@@ -9,7 +9,7 @@ per-model table (ENGINE); everything else is here (route B design, sections 3-4)
      WhisperJAV, SHA-256 checked, staged under a plain-ASCII name when needed);
   2. a mono WAV of the film (16 kHz; 48 kHz for a speech enhancer);
   3. scenes: the pass's scene detector, semantic by default with ChronosJAV's 12-48 s (W202 5d,
-     W214 2), auditok and silero with their own minimum and 48 s (design 22.9.1); the audio analytics
+     W214 2), auditok and silero with the same 12-48 s (since 1.10.3, W813 Q4); the audio analytics
      with semantic only (W202 5b, W211 C2, T55); then the pass's speech enhancer, if any, as the qwen
      pipeline runs it (one track, or enhanced audio for the speech segmenter only, W232 8);
   4. the speech segmenter, scene by scene, through ChronosJAV's VadGroupedFramer, with the settings of
@@ -132,8 +132,8 @@ class CrispASRPipeline(BasePipeline):
 
     # The scenes (pass_settings.scene_detector_for, scene_min_s_for, scene_max_s_for): semantic with ChronosJAV's 12 s
     # minimum (qwen_pipeline.py, safe chunking; W202 5d) and a 48 s maximum; MOSS-CrispASR semantic with 90-240 s
-    # (owner W482). auditok and silero keep their own minimum, with the same maximum: a 12 s minimum makes them drop a
-    # stretch of speech shorter than 12 s between long silences (design 22.9.1; owner W232 14).
+    # (owner W482). auditok and silero the same minimum and maximum since 1.10.3 (owner W808 D1, W813 Q4): they join
+    # a shorter piece to its neighbour; before, a 12 s minimum made them drop it (design 22.9.1; owner W232 14).
     # The model's own settings from the pass's Customize values (--passN-params), or None: a class with
     # from_params(params), prompt() and fixed_token_limit() (MOSS-CrispASR: crispasr/moss_prompt.MossSettings).
     MODEL_SETTINGS = None
@@ -234,8 +234,8 @@ class CrispASRPipeline(BasePipeline):
         self.cues: lines.CueSettings = cues or lines.DEFAULT_CUES
 
         self.audio_extractor = None
-        self.asr: Optional[BindingEngine] = None  # opened once per pass; BasePipeline.cleanup() closes it
-        self.aligner: Optional[CrispAligner] = None  # loaded once per pass when ENGINE.aligner; cleanup() unloads it
+        self.asr: Optional[BindingEngine] = None  # opened for each file's ASR step, closed after it (1.10.3, W776)
+        self.aligner: Optional[CrispAligner] = None  # loaded for each file to align, unloaded after it (1.10.3, W776)
         self._aligner_error: Optional[str] = None
         self._runtime: Optional[install.RuntimeChoice] = None
         self._model_path: Optional[Path] = None
@@ -274,6 +274,10 @@ class CrispASRPipeline(BasePipeline):
         self.notes = []
         self._text_changes = []
         self._model_texts = {}
+        # 1.10.3 subtitle sanitization gate: this file's count of lines kept for the pass-through words starts at 0
+        # (the text cleaner adds to it; cleanup.SrtCleanup.run says it, with relaxed).
+        from whisperjav.modules import subs_sanitization_gate as gate
+        gate.reset_file()
         input_file = Path(media_info["path"])
         basename = media_info["basename"]
         md = self._new_metadata(input_file, basename)
@@ -324,21 +328,31 @@ class CrispASRPipeline(BasePipeline):
         try:
             if groups:
                 results = self._transcribe(scenes, groups, md)
+                # 1.10.3 (owner W764, W776; model-memory inspection F4): the model is closed once its text is in,
+                # before the aligner opens, so the two never hold GPU memory together.
+                if self.asr is not None and self.asr.is_open:
+                    self.asr.close()
                 if self.engine.aligner and self.engine.text_cleanup:
                     self._clean_texts(scenes, results, md)
                 if self.engine.aligner:
                     aligned = self._align(scenes, results, md)
+            elif failed_scenes:
+                # 1.10.3 (owner W752 5; wording W764 2, texts sheet item 3): not "no speech was found" when the
+                # speech segmenter failed; its error is in the lines above.
+                logger.info(f"{self.LABEL}: the speech segmenter failed on {failed_scenes} of {len(scenes)} scene(s) "
+                            f"of {basename}; their speech was not transcribed (the error is above)")
             else:
                 logger.info(f"{self.LABEL}: no speech was found in {basename}")
         finally:
-            if self.enhancer_backend not in ("", "none"):
-                # With a speech enhancer the model is opened for each file's ASR step and closed after
-                # it, also when the step fails, so the enhancer and the CrispASR model never hold GPU
-                # memory together (W217 19; review P7 finding 15). The aligner goes with it.
-                if self.asr is not None and self.asr.is_open:
-                    self.asr.close()
-                if self.aligner is not None:
-                    self.aligner.unload()
+            # The model is opened for each file's ASR step and closed after it, also when the step fails, and the
+            # aligner goes with it, so the next file's speech enhancer and speech segmenter never share GPU memory
+            # with them (W217 19; review P7 finding 15). 1.10.3 (owner W764, W776; inspection F4, F6): for every
+            # file, with or without a speech enhancer; until 1.10.2, without one they stayed open for the whole pass
+            # (W202 5a), at the cost of no reload per file.
+            if self.asr is not None and self.asr.is_open:
+                self.asr.close()
+            if self.aligner is not None:
+                self.aligner.unload()
 
         self.progress.set_current_step("Building subtitles", 6, 6)
         stitched, count_raw = self._build_subtitles(scenes, results, basename, md, aligned)
@@ -426,7 +440,7 @@ class CrispASRPipeline(BasePipeline):
         return self._runtime, self._model_path
 
     def _engine(self, md: Dict) -> BindingEngine:
-        """The engine, opened at the first file's ASR step and kept for the pass (W202 5a)."""
+        """The engine, opened at each file's ASR step (1.10.3, owner W776; kept for the pass until 1.10.2, W202 5a)."""
         if self._setup_error is not None:
             raise self._setup_error
         if self.asr is None:
@@ -468,16 +482,15 @@ class CrispASRPipeline(BasePipeline):
         return Path(wav), float(duration)
 
     def scene_detector_kwargs(self) -> Dict[str, Any]:
-        """The scene detector's settings for this pass (design 22.9.1): semantic with the pipeline's minimum
-        (ChronosJAV's 12 s; MOSS-CrispASR 90 s, owner W482); auditok and silero with their own minimum; the pipeline's
-        longest scene for all three (48 s; MOSS-CrispASR 240 s, W482); none, one scene per file; rscn (owner
-        W448-W452; not offered in 1.10.1, W482), its preset for this pipeline (rscn/settings.py), its own lengths. The
-        Customize Scene tab's values on top (rscn takes only its rscn_ keys)."""
+        """The scene detector's settings for this pass (design 22.9.1): semantic, auditok and silero with the
+        pipeline's shortest scene (ChronosJAV's 12 s; MOSS-CrispASR 90 s, owner W482) and longest scene (48 s;
+        MOSS-CrispASR 240 s, W482); none, one scene per file; rscn (owner W448-W452; not offered in 1.10.1, W482), its
+        preset for this pipeline (rscn/settings.py), its own lengths. The Customize Scene tab's values on top (rscn takes
+        only its rscn_ keys). 1.10.3 (owner W808 D1, W813 Q4): auditok and silero get the minimum too, since they join a
+        shorter piece to its neighbour; before (W232 14), they kept their own, because they dropped it."""
         kwargs: Dict[str, Any] = {"method": self.scene_detector}
-        if self.scene_detector == "semantic":
+        if self.scene_detector in ("semantic", "auditok", "silero"):
             kwargs.update(min_duration=self.scene_min_s, max_duration=self.scene_max_s)
-        elif self.scene_detector in ("auditok", "silero"):
-            kwargs.update(max_duration=self.scene_max_s)
         elif self.scene_detector == "rscn":
             kwargs.update(pipeline=self.PIPELINE_NAME)
         kwargs.update(self.scene_params)
@@ -775,8 +788,8 @@ class CrispASRPipeline(BasePipeline):
         """Each group's text aligned to its audio, in place: an aligned group's segments become one segment whose
         tokens are the aligner's timed characters. Returns the indices (into ``results``) of the aligned groups.
 
-        The aligner is loaded once per pass; if it cannot be loaded, no group is aligned for the pass and each
-        file's summary says so. A group the aligner gives nothing for keeps the model's result.
+        The aligner is loaded for each file (1.10.3, owner W776; once per pass until 1.10.2); if it cannot be
+        loaded, no group is aligned for the pass and each file's summary says so. A group the aligner gives nothing for keeps the model's result.
         """
         if self._aligner_error is None and (self.aligner is None or not self.aligner.is_loaded):
             try:
@@ -880,7 +893,9 @@ class CrispASRPipeline(BasePipeline):
 
         md["stages"]["lines"] = {"subtitles": total, "scenes_with_lines": len(scene_srt_info),
                                  "clamped_times": stats.clamped_times,
-                                 "segments_without_token_times": stats.fallback_segments}
+                                 "segments_without_token_times": stats.fallback_segments,
+                                 # 1.10.3 (owner W751 B1 1): sentences given the next one's start, kept as a line
+                                 "joined_same_start": stats.joined_same_start}
         stitched = self.temp_dir / f"{basename}_stitched.srt"
         count = 0
         if scene_srt_info:

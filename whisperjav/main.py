@@ -126,7 +126,8 @@ from whisperjav.utils.run_outcome import (
     skipped_outcome,
     write_manifest,
 )
-from whisperjav.modules.media_discovery import MediaDiscovery
+from whisperjav.modules.media_discovery import (MediaDiscovery, left_out_lines, left_out_reason, output_folder_for,
+                                                same_subtitle_files)
 from whisperjav.modules.audio_integrity import AudioIntegrityStop
 from whisperjav.modules.qwen_errors import (
     NOT_STARTED as QWEN_NOT_STARTED,
@@ -190,6 +191,7 @@ from whisperjav.utils.device_detector import pass_device, resolve_run_device
 from whisperjav.utils.progress_aggregator import VerbosityLevel, create_progress_handler
 from whisperjav.utils.async_processor import AsyncPipelineManager, ProcessingStatus
 from whisperjav.utils.parameter_tracer import create_tracer
+from whisperjav.utils.progress_markers import emit_marker, transcribe_marker
 from whisperjav.config.manager import ConfigManager, quick_update_ui_preference
 
 # Translation service - direct function call instead of subprocess
@@ -830,9 +832,9 @@ def parse_arguments():
                             help="Do not write the per-scene ASR telemetry file.")
     async_group.add_argument("--model-refresh-audio-minutes", type=float,
                             default=DEFAULT_MODEL_REFRESH_AUDIO_MINUTES, metavar="MINUTES",
-                            help="Minutes of scene AUDIO handed to the recognizer before it is "
+                            help="Minutes of scene AUDIO handed to the ASR model before it is "
                                  "unloaded and reloaded as a fresh instance at the next scene "
-                                 "boundary (Balanced and Fidelity). Counted per recognizer "
+                                 "boundary (Balanced and Fidelity). Counted per ASR model "
                                  "instance: a Balanced batch shares one instance across its files, "
                                  "while Fidelity and --async-processing load one per file, so the "
                                  "count restarts with each file there. Containment for the "
@@ -855,7 +857,12 @@ def parse_arguments():
                                  "'empty' and 'suspect' are reported and exit 0. With 'suspect', "
                                  "a file whose audio check finds the audio track damaged is stopped "
                                  "before transcription.")
-    
+    # 1.10.3 (owner W753 CL2, W754; default strict W756 5; name W772; help text approved W802 3).
+    async_group.add_argument("--subs-sanitization-gate", choices=["strict", "relaxed"], default="strict",
+                            help="How strictly the subtitle clean-up treats words that are also common "
+                                 "hallucinations. strict (default): the clean-up as before. relaxed: lets more "
+                                 "terms through, such as 気持ちいい and イク, that strict can remove.")
+
     # Subtitle signature options
     signature_group = parser.add_argument_group("Subtitle Attribution")
     signature_group.add_argument("--credit", type=str,
@@ -1032,7 +1039,8 @@ def parse_arguments():
                            action="store_false",
                            help="Disable safe chunking, allow longer scenes")
     qwen_audio_group.add_argument("--qwen-scene-min-duration", type=float, default=None,
-                           help="Minimum scene duration in seconds (default: 12)")
+                           help="Shortest scene in seconds; a shorter piece is joined to its neighbour, never "
+                                "dropped (default: 12)")
     qwen_audio_group.add_argument("--qwen-scene-max-duration", type=float, default=None,
                            help="Maximum scene duration in seconds (default: 48)")
     qwen_audio_group.add_argument("--qwen-scene-clustering-threshold", type=float, default=None,
@@ -1080,10 +1088,12 @@ def parse_arguments():
                                 "none")
     qwen_audio_group.add_argument("--qwen-max-group-duration", type=float, default=None,
                            help="Max duration (seconds) for VAD segment grouping (default: 3.0 for Qwen3-ASR; "
-                                "anime-whisper 3.0 / 2.5 / 2.0 by sensitivity)")
+                                "anime-whisper: with WhisperSeg 3.0 / 2.5 / 2.0 by sensitivity, with another "
+                                "speech segmenter its own value)")
     qwen_audio_group.add_argument("--qwen-chunk-threshold", type=float, default=None,
                            help="Silence gap (seconds) above which segments are NOT grouped (default: 0.3 for Qwen3-ASR; "
-                                "anime-whisper 0.3 / 0.25 / 0.2 by sensitivity)")
+                                "anime-whisper: with WhisperSeg 0.3 / 0.25 / 0.2 by sensitivity, with another "
+                                "speech segmenter its own value)")
     qwen_audio_group.add_argument("--qwen-input-mode", type=str, default="assembly",
                            choices=["assembly", "context_aware", "vad_slicing"],
                            help="Audio input strategy: 'assembly' (default). "
@@ -1109,11 +1119,12 @@ def parse_arguments():
                                 "Prefer --qwen-vad-start-pad / --qwen-vad-end-pad.")
     qwen_audio_group.add_argument("--qwen-vad-start-pad", type=int, default=None,
                            help="VAD padding before speech onset, ms (default: 100 for Qwen3-ASR; "
-                                "anime-whisper 100 / 50 / 0 by sensitivity)")
+                                "anime-whisper: with WhisperSeg 100 / 50 / 0 by sensitivity, with another "
+                                "speech segmenter its own value)")
     qwen_audio_group.add_argument("--qwen-vad-end-pad", type=int, default=None,
                            help="VAD padding after speech offset, ms (default for Qwen3-ASR: 0 with "
-                                "WhisperSeg, 100 with other segmenters; anime-whisper 100 / 50 / 30 "
-                                "by sensitivity)")
+                                "WhisperSeg, 100 with other segmenters; anime-whisper: with WhisperSeg "
+                                "100 / 50 / 30 by sensitivity, with another speech segmenter its own value)")
     qwen_audio_group.add_argument("--qwen-max-speech-duration", type=float, default=None,
                            help="Force-split any single speech segment longer than this (seconds). "
                                 "Default with the WhisperSeg, TEN and FireRedVAD segmenters: 4 for "
@@ -1757,7 +1768,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
         # Dedicated Qwen3-ASR pipeline (ADR-004)
         from whisperjav.pipelines.qwen_pipeline import QwenPipeline
         from whisperjav.ensemble.pass_worker import resolve_qwen_sensitivity, SEGMENTER_PARAMS
-        from whisperjav.config.anime_whisper_vad import anime_whisperseg_defaults
+        from whisperjav.config.chronosjav_vad import anime_whisper_group_defaults
         initial_output_dir = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
         # Resolve sensitivity preset into segmenter_config
         _qwen_sensitivity = getattr(args, 'qwen_sensitivity', 'balanced')
@@ -1916,24 +1927,28 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
         # unless the user explicitly set them via CLI flags
         _gen_backend = qwen_kwargs.get("generator_backend", "qwen3")
         if _gen_backend == "anime-whisper":
-            # v1.9.0: per-sensitivity WhisperSeg VAD defaults (owner table, single
-            # source of truth). Balanced is the fallback for unknown sensitivity.
-            _aw_vad = anime_whisperseg_defaults(_qwen_sensitivity)
+            # The gap, longest group and pads: with WhisperSeg the per-sensitivity anime-whisper table (v1.9.0, owner
+            # table), with any other segmenter that segmenter's own preset (1.10.3, owner W753 CL3; before it the
+            # WhisperSeg table applied whatever the segmenter). Balanced is the fallback for unknown sensitivity.
+            _aw_vad = anime_whisper_group_defaults(_qwen_segmenter, _qwen_sensitivity)
             if not any(a.startswith('--qwen-model-id') for a in sys.argv):
                 qwen_kwargs["model_id"] = "litagin/anime-whisper"
             # The timestamp mode and timing model follow the same defaults as Qwen3-ASR (since 1.10.1
             # vad_only and none, owner W498 D1; in 1.10.0 the aligner and timing model, W254 Q6).
             if not any(a.startswith('--qwen-assembly-cleaner') for a in sys.argv):
                 qwen_kwargs["assembly_cleaner"] = False
-            if not any(a.startswith('--qwen-chunk-threshold') for a in sys.argv):
+            if "chunk_threshold_s" in _aw_vad and not any(a.startswith('--qwen-chunk-threshold') for a in sys.argv):
                 qwen_kwargs["segmenter_chunk_threshold"] = _aw_vad["chunk_threshold_s"]
-            if not any(a.startswith('--qwen-max-group-duration') for a in sys.argv):
+            if "max_group_duration_s" in _aw_vad and not any(
+                    a.startswith('--qwen-max-group-duration') for a in sys.argv):
                 qwen_kwargs["segmenter_max_group_duration"] = _aw_vad["max_group_duration_s"]
             # Per-sensitivity padding. The explicit pad flags (applied above) win;
             # --qwen-vad-padding sets both sides symmetrically, so it gates both.
-            if not any(a.startswith(('--qwen-vad-start-pad', '--qwen-vad-padding')) for a in sys.argv):
+            if "start_pad_ms" in _aw_vad and not any(
+                    a.startswith(('--qwen-vad-start-pad', '--qwen-vad-padding')) for a in sys.argv):
                 qwen_kwargs["segmenter_start_pad_ms"] = int(_aw_vad["start_pad_ms"])
-            if not any(a.startswith(('--qwen-vad-end-pad', '--qwen-vad-padding')) for a in sys.argv):
+            if "end_pad_ms" in _aw_vad and not any(
+                    a.startswith(('--qwen-vad-end-pad', '--qwen-vad-padding')) for a in sys.argv):
                 qwen_kwargs["segmenter_end_pad_ms"] = int(_aw_vad["end_pad_ms"])
         else:
             # Qwen3-ASR + WhisperSeg: end pad 0 ms at every sensitivity (owner, 2026-10-09);
@@ -1974,12 +1989,13 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
             file_name = Path(file_path_str).name
             media_basename = media_info.get('basename', Path(file_path_str).stem)
 
+            # The file's output folder: beside it ("source"), or the chosen folder with the input's subfolders kept
+            # (1.10.3, owner W750 B8, W756 3; modules/media_discovery.py output_folder_for).
+            per_file_dir = output_folder_for(media_info, args.output_dir)
+
             # Check if output already exists (--skip-existing)
             if getattr(args, 'skip_existing', False):
-                if output_to_source:
-                    expected_dir = Path(file_path_str).parent
-                else:
-                    expected_dir = Path(args.output_dir)
+                expected_dir = per_file_dir
                 expected_srt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.srt"
                 expected_vtt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.vtt"
                 if expected_srt.exists() or expected_vtt.exists():
@@ -1989,13 +2005,16 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                     outcomes.append(skipped_outcome(file_path_str))
                     continue
 
-            # Per-file output directory override for "source" mode
-            if output_to_source:
-                per_file_dir = Path(file_path_str).parent
+            # Per-file output directory ("source" mode, or a subfolder kept under the chosen folder)
+            if output_to_source or per_file_dir != Path(args.output_dir):
                 pipeline.output_dir = per_file_dir
                 per_file_dir.mkdir(parents=True, exist_ok=True)
+            elif Path(getattr(pipeline, "output_dir", per_file_dir)) != per_file_dir:
+                pipeline.output_dir = per_file_dir   # back to the chosen folder after a file of a subfolder
 
             progress.set_current_file(file_path_str, i)
+            # GUI per-file progress marker (parsed by webview_gui/api.py)
+            emit_marker(transcribe_marker(file_name, i, len(media_files)))
 
             outcome = None  # the outcome recorded for this file, if any
             try:
@@ -2223,12 +2242,11 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
 
     # Update resolved config with runtime options
     resolved_config['output_dir'] = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
-    if output_to_source:
-        # Each file's outputs go beside that file. The async processor builds
-        # one pipeline per task and honours a per-file 'output_dir'; without
-        # this every file in the batch landed beside the first one.
-        for _m in media_files:
-            _m['output_dir'] = str(Path(_m['path']).parent)
+    # Each file's outputs go beside that file ("source"), or into the chosen folder with the input's subfolders kept
+    # (1.10.3, owner W750 B8, W756 3). The async processor builds one pipeline per task and honours a per-file
+    # 'output_dir'; without this every file in the batch landed beside the first one.
+    for _m in media_files:
+        _m['output_dir'] = str(output_folder_for(_m, args.output_dir))
     resolved_config['temp_dir'] = args.temp_dir
     resolved_config['keep_temp_files'] = args.keep_temp
     resolved_config['subs_language'] = args.subs_language
@@ -2241,10 +2259,19 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
     resolved_config['model_refresh_audio_minutes'] = getattr(args, 'model_refresh_audio_minutes', DEFAULT_MODEL_REFRESH_AUDIO_MINUTES)
 
     # Create async manager
+    # Each file sends two file_start messages with the same file_number, so mark each number once.
+    _marked_files = set()
+
     def progress_callback(message: Dict):
         """Handle progress messages."""
         msg_type = message.get('type')
         if msg_type == 'file_start':
+            file_number = message.get('file_number', 1)
+            if file_number not in _marked_files:
+                _marked_files.add(file_number)
+                # GUI per-file progress marker (parsed by webview_gui/api.py)
+                emit_marker(transcribe_marker(Path(message['filename']).name, file_number,
+                                              message.get('total_files', len(files_to_process))))
             print(f"\nProcessing: {message['filename']}")
         elif msg_type == 'task_complete':
             if message['success']:
@@ -2271,10 +2298,7 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
         for media_info in media_files:
             file_path_str = media_info.get('path', 'Unknown File')
             media_basename = media_info.get('basename', Path(file_path_str).stem)
-            if output_to_source:
-                expected_dir = Path(file_path_str).parent
-            else:
-                expected_dir = Path(args.output_dir)
+            expected_dir = output_folder_for(media_info, args.output_dir)
             expected_srt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.srt"
             expected_vtt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.vtt"
             if expected_srt.exists() or expected_vtt.exists():
@@ -2611,6 +2635,46 @@ def apply_enhance_for_vad_default(args) -> None:
                             and _runs_speech_enhancer(getattr(args, "qwen_enhancer", None)))
 
 
+# 1.10.3 (owner W750 A3; wording W764 2, texts sheet item 1): Kotoba-Whisper bilingual gives the English of Direct to
+# English without times (kotoba-tech/kotoba-whisper#5; #515: a two-hour film came back as one untimed chunk).
+KOTOBA_BILINGUAL = "kotoba-whisper-bilingual"
+TRANSFORMERS_DEFAULT_MODEL = "kotoba-tech/kotoba-whisper-bilingual-v1.0"   # --hf-model-id, and the pass worker's
+KOTOBA_DIRECT_TO_ENGLISH_TEXT = (
+    "Direct to English does not work with Kotoba-Whisper bilingual: it gives the English text without times, so the "
+    "subtitles would be unusable. Make Japanese subtitles instead (subtitle language: Japanese), then translate them "
+    "with AI translation.")
+
+
+def transformers_models(args) -> list:
+    """The Hugging Face model of each transformers run or pass: --mode transformers (--hf-model-id), or each Ensemble
+    pass with the transformers pipeline (--passN-model, else --passN-hf-params' model_id, else the pass worker's
+    default; ensemble/pass_worker.py prepare_transformers_params and the "model" override)."""
+    if not getattr(args, "ensemble", False):
+        if getattr(args, "mode", None) == "transformers" and getattr(args, "pipeline", None) is None:
+            return [getattr(args, "hf_model_id", None) or TRANSFORMERS_DEFAULT_MODEL]
+        return []
+    models = []
+    for n in (1, 2):
+        if getattr(args, f"pass{n}_pipeline", None) != "transformers":
+            continue
+        try:
+            hf_params = json.loads(getattr(args, f"pass{n}_hf_params", None) or "{}")
+        except (TypeError, ValueError):
+            hf_params = {}
+        own = hf_params.get("model_id") if isinstance(hf_params, dict) else None
+        models.append(getattr(args, f"pass{n}_model", None) or own or TRANSFORMERS_DEFAULT_MODEL)
+    return models
+
+
+def validate_direct_to_english_models(args) -> None:
+    """Kotoba-Whisper bilingual with Direct to English stops before any audio is read (1.10.3, owner W750 A3).
+    Raises ValueError; main() turns it into exit status 2 (the GUI then says "The run did not start")."""
+    if getattr(args, "subs_language", None) != "direct-to-english":
+        return
+    if any(KOTOBA_BILINGUAL in str(model).lower() for model in transformers_models(args)):
+        raise ValueError(KOTOBA_DIRECT_TO_ENGLISH_TEXT)
+
+
 def validate_balanced_vad_options(args) -> None:
     """
     Enforce requirements S2/S9: the balanced pipeline offers no external speech segmenter.
@@ -2755,6 +2819,8 @@ def main():
         # 1.10.0: a CrispASR pass needs a model it knows, Japanese audio and a speech
         # segmenter (CrispASR master plan 2.4; owner Q14, Q19).
         validate_crispasr_passes(args)
+        # 1.10.3 (owner W750 A3): Kotoba-Whisper bilingual with Direct to English stops here.
+        validate_direct_to_english_models(args)
         # 1.10.2 (owner W596 3): enhance for VAD only, the default for every speech enhancer.
         apply_enhance_for_vad_default(args)
     except ValueError as exc:
@@ -2769,6 +2835,11 @@ def main():
     if "suspect" in parse_fail_on(getattr(args, 'fail_on', None)):
         from whisperjav.modules.audio_integrity import STOP_ENV
         os.environ[STOP_ENV] = "1"
+
+    # 1.10.3 (owner W753 CL2, W754): the subtitle sanitization gate reaches every run path, the Ensemble's pass processes
+    # included, through the environment, as above. Set always, so a value left in the shell cannot change a run.
+    from whisperjav.modules.subs_sanitization_gate import ENV as SUBS_SANITIZATION_GATE_ENV
+    os.environ[SUBS_SANITIZATION_GATE_ENV] = getattr(args, 'subs_sanitization_gate', None) or "strict"
 
     # Run environment checks if requested
     if args.check or args.check_verbose:
@@ -3647,6 +3718,15 @@ def main():
                      "and WhisperJAV will use your system's temporary folder.")
         sys.exit(1)
 
+    # Two inputs that would write their subtitle file into the same folder under the same name (1.10.3, owner W808
+    # D2, W810, W811): the first is kept, the others are left out, named here and in the run summary ("skipped").
+    media_files, _left_out = same_subtitle_files(media_files, args.output_dir)
+    if _left_out:
+        for _line in left_out_lines(_left_out):
+            logger.warning(_line)
+    # The files this run takes up, for the interrupted-run line (main: "after N of M file(s)").
+    _files_to_run = list(media_files)
+
     logger.info(f"Found {len(media_files)} "
                 f"file{'' if len(media_files) == 1 else 's'} to process:")
     leftover_paths = []
@@ -3693,8 +3773,10 @@ def main():
     import datetime as _dt
     _run_started_at = _dt.datetime.now()
     # The run's outcomes, one per file, shared by every execution path so an
-    # interrupted run still reports the files that finished.
-    outcomes: List[FileOutcome] = []
+    # interrupted run still reports the files that finished. The files left out at intake are in it from the start
+    # (1.10.3, owner W811 Q2, Q5: state "skipped", which never fails a run).
+    outcomes: List[FileOutcome] = [skipped_outcome(str(_info['path']), left_out_reason(_earlier))
+                                   for _info, _earlier in _left_out]
 
     # Create parameter tracer for ensemble mode (must be created before try block)
     tracer = create_tracer(args.trace_params) if args.ensemble else None
@@ -3854,12 +3936,11 @@ def main():
             _all_media_files = media_files
             if getattr(args, 'skip_existing', False):
                 _out_lang = 'en' if args.subs_language == 'direct-to-english' else language_code
-                _to_source = str(args.output_dir).lower().strip() == "source"
                 _remaining = []
                 for media_info in media_files:
                     _src = Path(media_info.get('path', ''))
                     _base = media_info.get('basename', _src.stem)
-                    _dir = _src.parent if _to_source else Path(args.output_dir)
+                    _dir = output_folder_for(media_info, args.output_dir)   # 1.10.3: subfolders kept
                     if (_dir / f"{_base}.{_out_lang}.merged.whisperjav.srt").exists():
                         logger.info(f"Skipping (merged output exists): {_src.name}")
                         outcomes.append(skipped_outcome(str(_src), "merged output already exists"))
@@ -4199,19 +4280,40 @@ def main():
         if not args.keep_temp:
             logger.debug("Cleaning up temporary files...")
             cleanup_temp_directory(args.temp_dir)
+        _ran, _to_run = _interrupted_counts(outcomes, _files_to_run)
         sys.exit(_finish_interrupted_run(
             outcomes, args, media_files, _run_started_at,
-            f"Interrupted by user after {len(outcomes)} of {len(media_files)} file(s); "
+            f"Interrupted by user after {_ran} of {_to_run} file(s); "
             "the table covers the files that finished."))
     except Exception as e:
         logger.error(f"An unexpected error occurred: {e}", exc_info=True)
         if not args.keep_temp:
             logger.debug("Cleaning up temporary files...")
             cleanup_temp_directory(args.temp_dir)
+        _ran, _to_run = _interrupted_counts(outcomes, _files_to_run)
         sys.exit(_finish_interrupted_run(
             outcomes, args, media_files, _run_started_at,
-            f"Run stopped by an unexpected error after {len(outcomes)} of "
-            f"{len(media_files)} file(s): {e}"))
+            f"Run stopped by an unexpected error after {_ran} of "
+            f"{_to_run} file(s): {e}"))
+
+
+# The run-summary reasons of files that never started because of a check before the run (1.10.3, D2): left out at
+# intake (media_discovery.left_out_reason), or skipped by --skip-existing (skipped_outcome's reasons in this file).
+_SKIP_EXISTING_REASONS = ("output already exists", "merged output already exists")
+
+
+def _skipped_before_start(outcome: FileOutcome) -> bool:
+    return outcome.state == "skipped" and (outcome.detail in _SKIP_EXISTING_REASONS
+                                           or outcome.detail.startswith("left out: "))
+
+
+def _interrupted_counts(outcomes: List[FileOutcome], files_to_run: List[Dict]) -> tuple:
+    """N and M of the interrupted-run line "after N of M file(s)" (1.10.3, D2): N, the files with a row that started;
+    M, the files this run took up after the intake check, less those --skip-existing skipped. Before, both counted
+    the rows of files that never started."""
+    skipped_existing = sum(1 for o in outcomes if o.state == "skipped" and o.detail in _SKIP_EXISTING_REASONS)
+    ran = sum(1 for o in outcomes if not _skipped_before_start(o))
+    return ran, max(len(files_to_run) - skipped_existing, 0)
 
 
 def _finish_interrupted_run(outcomes, args, media_files, started_at, note: str) -> int:

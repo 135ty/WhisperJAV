@@ -9,23 +9,35 @@ from pathlib import Path
 
 # PySubtrans extracts only the last occurrence of each context tag. Some local
 # models repeat these tags after every cue, leaving earlier copies in the SRT.
+# 1.10.3 (owner W752 1, #460): a block opened by any of the three tags and closed by any of them is removed, as a
+# model may close <scene> with </summary> (the poster's 10 lines); before, only a block closed by its own tag was.
+# The text between such tags is the model's context note, never a subtitle. A block ends at its own closing tag when
+# one comes before another opening tag of its kind (so a block holding another kind's block, <summary> ... <scene>
+# ... </scene> ... </summary>, is removed whole, as in 1.10.2); otherwise at another closing tag, with no opening tag
+# between (so a lone opening tag never reaches into the blocks after it; review 7.1 F6). The guard is unchanged: a
+# block never runs past the next cue's "#number" line.
 _CONTEXT_TAG_PAIR = re.compile(
     r"<(?P<tag>summary|scene|synopsis)>"
-    r"(?P<value>(?:(?!\n[ \t]*#\d+\b)[\s\S])*?)"
-    r"</(?P=tag)>",
+    r"(?:"
+    r"(?P<own>(?:(?!\n[ \t]*#\d+\b)(?!<(?P=tag)>)[\s\S])*?)</(?P=tag)>"
+    r"|"
+    r"(?P<other>(?:(?!\n[ \t]*#\d+\b)(?!<(?:summary|scene|synopsis)>)[\s\S])*?)</(?:summary|scene|synopsis)>"
+    r")",
     re.IGNORECASE,
 )
 
 
 def strip_translation_context_tags(text: str) -> tuple[str, dict[str, str], int]:
-    """Remove complete context tags and retain the last value of each kind."""
+    """Remove complete context-tag blocks (opened and closed by any of the three tags) and retain the last value of
+    each kind, named by its opening tag."""
     context = {}
     count = 0
 
     def remove(match):
         nonlocal count
         count += 1
-        context[match.group("tag").lower()] = match.group("value").strip()
+        value = match.group("own") if match.group("own") is not None else match.group("other")
+        context[match.group("tag").lower()] = value.strip()
         return ""
 
     return _CONTEXT_TAG_PAIR.sub(remove, text), context, count
@@ -85,6 +97,12 @@ def apply_translation_context_filter(translator) -> bool:
 # "翻译>" on lines of their own (#460, 2026-11-02): a line that is only one
 # short word followed by ">" is never subtitle text either.
 FORMAT_LABELS_TEXT = "Translation>, Original>, the same labels in another language such as 翻译>, or a #number line"
+
+# 1.10.3 (owner W752 1 (b), W764 2: texts sheet item 8): a context tag the removal could not take (opened and not
+# closed within one subtitle, or a closing tag alone) is named by the end-of-translation warning too. Only that warning:
+# PySubtrans's retry check and the retry's instruction to the model keep FORMAT_LABELS_TEXT and _format_marker.
+_CONTEXT_TAG_LEFT = re.compile(r"</?(?:summary|scene|synopsis)>", re.IGNORECASE)
+END_LABELS_TEXT = FORMAT_LABELS_TEXT + ", or a <summary>, <scene> or <synopsis> tag"
 
 
 def _format_marker(task_type: str = "Translation"):
@@ -154,7 +172,7 @@ def apply_format_marker_check(translator) -> bool:
 
 
 def srt_format_marker_entries(path, task_type: str = "Translation") -> list:
-    """Entry numbers of the saved SRT whose text holds a format label.
+    """Entry numbers of the saved SRT whose text holds a format label or a context tag (END_LABELS_TEXT).
 
     Read from the written file: PySubtrans numbers the SRT entries again,
     so its own line numbers differ once an earlier line is untranslated.
@@ -163,7 +181,7 @@ def srt_format_marker_entries(path, task_type: str = "Translation") -> list:
 
     marker = _format_marker(task_type)
     return [item.index for item in pysrt.open(str(path), encoding="utf-8-sig")
-            if marker.search(item.text)]
+            if marker.search(item.text) or _CONTEXT_TAG_LEFT.search(item.text)]
 
 
 def clean_resumed_translation_tags(project) -> int:
@@ -1289,7 +1307,7 @@ def translate_subtitle(
             if _marked:
                 _shown = ", ".join(f"#{n}" for n in _marked[:20]) + (", …" if len(_marked) > 20 else "")
                 print(f"[TRANSLATE] WARNING: {len(_marked)} translated subtitles still contain answer-format "
-                      f"labels ({FORMAT_LABELS_TEXT}): {_shown} — "
+                      f"labels ({END_LABELS_TEXT}): {_shown} — "
                       f"check them in {output_path.name}", file=sys.stderr)
 
         # #460: subtitles without a translation are left out of the written file; say how many and which

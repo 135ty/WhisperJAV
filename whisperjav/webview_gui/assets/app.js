@@ -1044,6 +1044,8 @@ const FormManager = {
             skip_existing: document.getElementById('skipExisting').checked,
             fail_on_empty: document.getElementById('failOnEmpty').checked,
             fail_on_suspect: document.getElementById('failOnSuspect').checked,
+            // 1.10.3 (owner W753 CL2, W754): Advanced Options' subtitle sanitization gate, strict by default
+            subs_sanitization_gate: document.getElementById('subsSanitizationGate')?.value || 'strict',
             asr_telemetry: document.getElementById('asrTelemetry').checked,
             // v1.9.2 (CFF1): minutes of scene audio before the recognizer is reloaded (0 = never)
             model_refresh_audio_minutes: document.getElementById('modelRefreshAudioMinutes').value,
@@ -1114,6 +1116,60 @@ const FormManager = {
 const ConsoleManager = {
     init() {
         document.getElementById('clearConsoleBtn').addEventListener('click', () => this.clear());
+        const copyBtn = document.getElementById('copyConsoleBtn');
+        if (copyBtn) copyBtn.addEventListener('click', () => this.copy());
+    },
+
+    // 1.10.3 (owner W749 4): the console's text to the clipboard, every API key masked by
+    // api.py mask_keys (the keys typed in the two key boxes are passed so that they are masked
+    // wherever they appear). If the masking cannot run, nothing is copied.
+    async copy() {
+        const btn = document.getElementById('copyConsoleBtn');
+        const output = document.getElementById('consoleOutput');
+        const text = Array.from(output.querySelectorAll('.console-line'))
+            .map(line => line.textContent).join('\n');
+        const keys = ['translatorApiKey', 'translationApiKey']
+            .map(id => (document.getElementById(id) || {}).value || '')
+            .filter(value => value.trim());
+        let masked = null;
+        try {
+            const result = await pywebview.api.console_text_for_copy(text, keys);
+            if (result && result.success) masked = result.text;
+        } catch (e) {
+            masked = null;
+        }
+        if (masked === null) return;
+        if (await this._toClipboard(masked) && btn) {
+            btn.textContent = 'Copied';
+            clearTimeout(this._copyTimer);
+            this._copyTimer = setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        }
+    },
+
+    async _toClipboard(text) {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (e) {
+            // the page may not be allowed the Clipboard API: the older way below
+        }
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        let copied = false;
+        try {
+            copied = document.execCommand('copy');
+        } catch (e) {
+            copied = false;
+        }
+        document.body.removeChild(area);
+        return copied;
     },
 
     log(message, type = 'info') {
@@ -1416,8 +1472,22 @@ const ProcessManager = {
                 // should act; the rest must exit here.
                 if (!AppState.statusPollInterval) return;
 
-                // Update status label
-                ProgressManager.setStatus(this.formatStatus(status.status));
+                // Update status label, with the per-file indicator when available
+                if (status.current_file) {
+                    const count = status.files_total
+                        ? ` (${status.files_current}/${status.files_total})`
+                        : '';
+                    const passLabel = (status.pass_number && status.pass_total)
+                        ? ` Pass ${status.pass_number}/${status.pass_total}`
+                        : '';
+                    ProgressManager.setStatus(
+                        `Transcribing${passLabel}: ${status.current_file}${count}`);
+                    if (typeof status.progress === 'number') {
+                        ProgressManager.setProgress(status.progress);
+                    }
+                } else {
+                    ProgressManager.setStatus(this.formatStatus(status.status));
+                }
 
                 // Check if process finished
                 if (status.status === 'completed' ||
@@ -7008,6 +7078,8 @@ const EnsembleManager = {
             skip_existing: document.getElementById('skipExisting').checked,
             fail_on_empty: document.getElementById('failOnEmpty').checked,
             fail_on_suspect: document.getElementById('failOnSuspect').checked,
+            // 1.10.3 (owner W753 CL2, W754): Advanced Options' subtitle sanitization gate, strict by default
+            subs_sanitization_gate: document.getElementById('subsSanitizationGate')?.value || 'strict',
             asr_telemetry: document.getElementById('asrTelemetry').checked,
             // #415: shared Advanced-options checkbox (Transcription tab), like asrTelemetry
             offline_mode: document.getElementById('offlineMode').checked,
@@ -8418,6 +8490,8 @@ const ProviderUIManager = {
             return;
         }
 
+        TranslatorManager.setOverridePlaceholder(modelOverrideEl, provider);
+
         if (provider === 'ollama') {
             if (apiKeyRow) apiKeyRow.style.display = 'none';
             if (ollamaPanel) ollamaPanel.style.display = 'block';
@@ -8469,16 +8543,12 @@ const ProviderUIManager = {
         }
 
         // Non-Ollama providers — flat list
-        const providerModels = TranslatorManager.providerModels;
-        const models = providerModels[provider] || [];
+        modelSelect.innerHTML = TranslatorManager.modelOptionsHtml(provider);
 
-        modelSelect.innerHTML = '<option value="">Default</option>' +
-            models.map(m => {
-                let label = m;
-                return `<option value="${m}">${label}</option>`;
-            }).join('');
-
-        if (currentValue) modelSelect.value = currentValue;
+        // A value the list no longer offers falls back to "Default"
+        if (currentValue && Array.from(modelSelect.options).some(o => o.value === currentValue)) {
+            modelSelect.value = currentValue;
+        }
 
     },
 
@@ -8570,22 +8640,89 @@ const TranslatorManager = {
         currentFile: null
     },
 
-    // Provider model options (Ollama models are now driven by OllamaStateManager)
+    // Provider model options (Ollama models are now driven by OllamaStateManager).
+    // The first entry is the default in providers.py. The "Default" option names it.
     providerModels: {
         // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
         // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
         // v1.9.5 (PR #457): flash is now 'deepseek-flash'; 'deepseek-v4-flash' still accepted.
         deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
-        gemini: ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],  // WP-002: 2.0 / 1.5 are retired
+        // WP-002: 2.0 / 1.5 are retired. 3.1 Pro (preview) added for harder material.
+        gemini: ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview'],
         // 1.10.2 (owner W624 A): the current three, Haiku 5.5 (the default) first; the 3.x names had left Anthropic's list.
         claude: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'],
-        gpt: ['gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo'],
+        gpt: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.1-sol'],
         // #325: the routed DeepSeek model was deprecated 2026-07-24 alongside the
         // direct one; v4-flash is now published on OpenRouter, so both agree again.
-        openrouter: ['deepseek/deepseek-v4-flash', 'deepseek/deepseek-v4-pro', 'anthropic/claude-3.5-sonnet', 'openai/gpt-4o'],
-        glm: ['glm-4-flash', 'glm-4', 'glm-4-plus'],
-        groq: ['llama-3.3-70b-versatile', 'llama-3.1-70b-versatile', 'mixtral-8x7b-32768'],
+        // Claude and GPT slugs checked against openrouter.ai/api/v1/models.
+        openrouter: ['deepseek/deepseek-v4-flash', 'deepseek/deepseek-v4-pro', 'anthropic/claude-haiku-5.5',
+                     'anthropic/claude-sonnet-5.5', 'openai/gpt-6-luna'],
+        // The bare glm-4 names are gone from Zhipu's list. glm-4.7-flash is free.
+        glm: ['glm-4.7-flash', 'glm-5.3-flash', 'glm-5.3'],
+        // Groq shut down the Llama 3 and Mixtral models.
+        groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
         custom: []
+    },
+
+    /**
+     * Build the model drop-down options of a cloud provider.
+     * The blank option names the default model and follows a later change of the default.
+     * Every model, the default too, is also listed under its own name.
+     * So a remembered pick of the default by name is restored exactly.
+     * @param {string} provider - Provider key, such as 'claude'.
+     * @returns {string} The option elements as HTML.
+     */
+    modelOptionsHtml(provider) {
+        const models = this.providerModels[provider] || [];
+        const label = models.length ? `Default (${models[0]})` : 'No default - type a model';
+        return `<option value="">${label}</option>` +
+            models.map(m => `<option value="${m}">${m}</option>`).join('');
+    },
+
+    /**
+     * Make the model override box say which default it replaces.
+     * Ollama keeps the box's original placeholder.
+     * @param {HTMLInputElement|null} input - The override box.
+     * @param {string} provider - Provider key, such as 'claude'.
+     * @returns {void}
+     */
+    /**
+     * 1.10.3 (owner W624 A): after a successful Test Connection, the model menu also offers every
+     * chat model the provider lists for this key (api.py test_provider_connection "models"), in a
+     * group of its own below the fixed entries. The chosen entry stays chosen.
+     * @param {HTMLSelectElement|null} select - The model menu.
+     * @param {string} provider - Provider key, such as 'claude'.
+     * @param {string[]} ids - The models the provider lists.
+     * @param {string} [name] - The provider's name as the menu shows it (api.py "provider_name"; 1.10.3, owner W772).
+     * @returns {number} How many models were added.
+     */
+    addListedModels(select, provider, ids, name) {
+        if (!select || !Array.isArray(ids) || !ids.length) return 0;
+        const chosen = select.value;
+        const fixed = this.providerModels[provider] || [];
+        const extra = ids.filter(id => typeof id === 'string' && id && !fixed.includes(id));
+        select.innerHTML = this.modelOptionsHtml(provider);
+        if (extra.length) {
+            const group = document.createElement('optgroup');
+            group.label = `Listed by ${name || provider} for this key`;
+            for (const id of extra) {
+                const option = document.createElement('option');
+                option.value = id;
+                option.textContent = id;
+                group.appendChild(option);
+            }
+            select.appendChild(group);
+        }
+        if (Array.from(select.options).some(o => o.value === chosen)) select.value = chosen;
+        return extra.length;
+    },
+
+    setOverridePlaceholder(input, provider) {
+        if (!input) return;
+        if (!('placeholder' in input.dataset)) input.dataset.placeholder = input.placeholder;
+        const defaultModel = (this.providerModels[provider] || [])[0];
+        if (provider === 'ollama') input.placeholder = input.dataset.placeholder;
+        else input.placeholder = defaultModel ? `Optional - replaces ${defaultModel}` : 'Model name (required)';
     },
 
     init() {
@@ -8632,13 +8769,7 @@ const TranslatorManager = {
         const modelSelect = document.getElementById('translatorModel');
         if (!modelSelect) return;
 
-
-        const models = this.providerModels[provider] || [];
-        modelSelect.innerHTML = '<option value="">Default</option>' +
-            models.map(m => {
-                let label = m;
-                return `<option value="${m}">${label}</option>`;
-            }).join('');
+        modelSelect.innerHTML = this.modelOptionsHtml(provider);
     },
 
     async updateApiKeyStatus(provider) {
@@ -8693,6 +8824,9 @@ const TranslatorManager = {
                     statusEl.textContent = 'Connected';
                     statusEl.className = 'api-status configured';
                 }
+                const listedBy = result.provider_name || provider;
+                const added = this.addListedModels(document.getElementById('translatorModel'), provider, result.models, listedBy);
+                if (added) ConsoleManager.log(`Model menu: ${added} more model(s) listed by ${listedBy} for this key`, 'info');
             } else {
                 ConsoleManager.log(`Connection to ${provider} failed: ${result.error}`, 'error');
                 if (statusEl) {
@@ -8799,7 +8933,10 @@ const TranslatorManager = {
 
                 // Update current file display
                 if (status.current_file) {
-                    this.setStatus(`Translating: ${status.current_file}`);
+                    const count = status.files_total
+                        ? ` (${status.files_current}/${status.files_total})`
+                        : '';
+                    this.setStatus(`Translating: ${status.current_file}${count}`);
                 }
 
                 // Fetch logs
@@ -9121,23 +9258,8 @@ const TranslateIntegrationManager = {
 // Translation Settings Modal Manager
 // ============================================================
 const TranslationSettingsModal = {
-    // Provider model options (Ollama models are now driven by OllamaStateManager)
-    providerModels: {
-        // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
-        // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
-        // v1.9.5 (PR #457): flash is now 'deepseek-flash'; 'deepseek-v4-flash' still accepted.
-        deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
-        gemini: ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'],  // WP-002: 2.0 / 1.5 are retired
-        // 1.10.2 (owner W624 A): as the Translate tab's menu above, Haiku 5.5 (the default) first.
-        claude: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'],
-        gpt: ['gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo'],
-        // #325: the routed DeepSeek model was deprecated 2026-07-24 alongside the
-        // direct one; v4-flash is now published on OpenRouter, so both agree again.
-        openrouter: ['deepseek/deepseek-v4-flash', 'deepseek/deepseek-v4-pro', 'anthropic/claude-3.5-sonnet', 'openai/gpt-4o'],
-        glm: ['glm-4-flash', 'glm-4', 'glm-4-plus'],
-        groq: ['llama-3.3-70b-versatile', 'llama-3.1-70b-versatile', 'mixtral-8x7b-32768'],
-        custom: []
-    },
+    // Shares TranslatorManager's table so the two cannot drift apart.
+    providerModels: TranslatorManager.providerModels,
 
     // Settings state
     settings: {
@@ -9342,14 +9464,7 @@ const TranslationSettingsModal = {
         const modelSelect = document.getElementById('ensembleTranslateModel');
         if (!modelSelect) return;
 
-
-        const models = this.providerModels[provider] || [];
-        modelSelect.innerHTML = '<option value="">Default</option>' +
-            models.map(m => {
-                let label = m;
-                return `<option value="${m}">${label}</option>`;
-            }).join('');
-
+        modelSelect.innerHTML = TranslatorManager.modelOptionsHtml(provider);
     },
 
     async testConnection() {
@@ -9387,6 +9502,10 @@ const TranslationSettingsModal = {
                     statusEl.textContent = 'Connected';
                     statusEl.className = 'api-status connected';
                     ConsoleManager.log(`API connection successful: ${provider}`, 'success');
+                    const listedBy = result.provider_name || provider;
+                    const added = TranslatorManager.addListedModels(
+                        document.getElementById('ensembleTranslateModel'), provider, result.models, listedBy);
+                    if (added) ConsoleManager.log(`Model menu: ${added} more model(s) listed by ${listedBy} for this key`, 'info');
                 } else {
                     statusEl.textContent = 'Failed';
                     statusEl.className = 'api-status error';
@@ -9451,6 +9570,7 @@ const SettingsPersistence = {
         'offlineMode':      { key: 'offlineMode',    prop: 'checked' },
         'failOnEmpty':      { key: 'failOnEmpty',    prop: 'checked' },
         'failOnSuspect':    { key: 'failOnSuspect',  prop: 'checked' },
+        'subsSanitizationGate': { key: 'subsSanitizationGate', prop: 'value' },
         'asrTelemetry':     { key: 'asrTelemetry',   prop: 'checked' },
         'modelRefreshAudioMinutes': { key: 'modelRefreshAudioMinutes', prop: 'value' },
         // v1.9.3 (D1/#381): the Ensemble tab's two-pass selectors. The backend has

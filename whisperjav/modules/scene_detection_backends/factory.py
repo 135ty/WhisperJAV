@@ -62,7 +62,6 @@ _BACKEND_DEPENDENCIES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-
 class SceneDetectorFactory:
     """
     Factory for creating scene detector instances.

@@ -649,11 +649,17 @@ class QwenPipeline(BasePipeline):
     SAVE_POINT_STAGE_SUFFIX = ".savepoint.json"   # {"stage": ..., "subtitles": n}, read by the Ensemble
     # Set by the Ensemble pass worker (owner W462, W463 C1): only an Ensemble pass keeps a failed pass's save-point.
     save_points = False
+    # Set by the Ensemble pass worker before each file: the save-point's name, <name>.<position in the pass's list>
+    # (1.10.3, D2 1b; pass_worker.save_point_name), so two inputs of one name in one pass keep their own.
+    save_point_name: Optional[str] = None
+
+    def _save_point_stem(self, media_basename: str) -> str:
+        return self.save_point_name or media_basename
 
     def _clear_save_point(self, media_basename: str) -> None:
         """No earlier save-point may pass for this run's (a cancelled or crashed run, --keep-temp)."""
         for suffix in (self.SAVE_POINT_SUFFIX, self.SAVE_POINT_STAGE_SUFFIX):
-            (self.temp_dir / f"{media_basename}{suffix}").unlink(missing_ok=True)
+            (self.temp_dir / f"{self._save_point_stem(media_basename)}{suffix}").unlink(missing_ok=True)
 
     def _write_save_point(self, draft: list, scene_paths: list, media_basename: str, stage: str) -> None:
         """The save-point SRT (owner W462, W463 C1): the orchestrator's scene results (``stage``: before the timing
@@ -676,14 +682,14 @@ class QwenPipeline(BasePipeline):
                 continue
             if scene_srt_path.exists() and scene_srt_path.stat().st_size > 0:
                 scene_srt_info.append((scene_srt_path, scene_paths[idx][1]))
-        target = self.temp_dir / f"{media_basename}{self.SAVE_POINT_SUFFIX}"
+        target = self.temp_dir / f"{self._save_point_stem(media_basename)}{self.SAVE_POINT_SUFFIX}"
         if scene_srt_info:
             count = self.stitcher.stitch(scene_srt_info, target)
         else:
             target.write_text("", encoding="utf-8")
             count = 0
         import json as _json
-        (self.temp_dir / f"{media_basename}{self.SAVE_POINT_STAGE_SUFFIX}").write_text(
+        (self.temp_dir / f"{self._save_point_stem(media_basename)}{self.SAVE_POINT_STAGE_SUFFIX}").write_text(
             _json.dumps({"stage": stage, "subtitles": count}), encoding="utf-8")
         logger.info("Save-point (%s): %d subtitles in %s", stage, count, target)
 
@@ -723,6 +729,10 @@ class QwenPipeline(BasePipeline):
         # Routine notes, printed under the file's row in the run summary; they never change its state (main.py,
         # "Routine notes from the passes"). 1.10.2 (#501): the aligner events go here, as in the GGUF pipelines.
         self.notes = []
+        # 1.10.3 subtitle sanitization gate: this file's count of lines kept for the pass-through words starts at 0
+        # (the text cleaner and Phase 8 add to it; said at the end of Phase 8, with relaxed).
+        from whisperjav.modules import subs_sanitization_gate as gate
+        gate.reset_file()
         input_file = Path(media_info["path"])
         media_basename = media_info["basename"]
         pipeline_start = time.time()
@@ -794,11 +804,13 @@ class QwenPipeline(BasePipeline):
         # scenes within the Qwen ASR + ForcedAligner sweet spot.
         # Tight scenes (12-48s) reduce timestamp drift and give the
         # aligner shorter, more manageable audio to align.
+        # 1.10.3 (owner W808 D1, W813 Q4): the minimum for every scene detector; each joins a shorter piece to its
+        # neighbour (auditok and silero too since 1.10.3; before, they dropped it with its speech).
         if self.safe_chunking:
-            min_dur = self.scene_min_override if self.scene_min_override is not None else 12
             max_dur = self.scene_max_override if self.scene_max_override is not None else 48
-            scene_detector_kwargs["min_duration"] = min_dur
+            min_dur = self.scene_min_override if self.scene_min_override is not None else 12
             scene_detector_kwargs["max_duration"] = max_dur
+            scene_detector_kwargs["min_duration"] = min_dur
             logger.info(
                 "Phase 2: Safe chunking "
                 "(min=%ss, max=%ss)",
@@ -900,12 +912,21 @@ class QwenPipeline(BasePipeline):
             def _enhancement_progress(scene_num, total, scene_name):
                 logger.debug(f"Enhancing scene {scene_num}/{total}: {scene_name}")
 
-            enhanced_paths = enhance_scenes(
-                scene_paths, enhancer, self.temp_dir,
-                progress_callback=_enhancement_progress,
-                degradations=self.degradations,
-            )
-            original_16k_paths = resample_scenes(scene_paths, self.temp_dir)
+            try:
+                enhanced_paths = enhance_scenes(
+                    scene_paths, enhancer, self.temp_dir,
+                    progress_callback=_enhancement_progress,
+                    degradations=self.degradations,
+                )
+                original_16k_paths = resample_scenes(scene_paths, self.temp_dir)
+            except BaseException:
+                # 1.10.3 (owner W776; model-memory inspection, section 3): the enhancer is released also when
+                # enhancing fails. A failure of the release itself is logged only, so the run's own error goes on.
+                try:
+                    enhancer.cleanup()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Speech enhancer release after a failed enhancement failed", exc_info=True)
+                raise
 
             # VRAM Block 1 cleanup — release enhancer before loading ASR
             enhancer.cleanup()
@@ -928,11 +949,20 @@ class QwenPipeline(BasePipeline):
             def _enhancement_progress(scene_num, total, scene_name):
                 logger.debug(f"Enhancing scene {scene_num}/{total}: {scene_name}")
 
-            scene_paths = enhance_scenes(
-                scene_paths, enhancer, self.temp_dir,
-                progress_callback=_enhancement_progress,
-                degradations=self.degradations,
-            )
+            try:
+                scene_paths = enhance_scenes(
+                    scene_paths, enhancer, self.temp_dir,
+                    progress_callback=_enhancement_progress,
+                    degradations=self.degradations,
+                )
+            except BaseException:
+                # 1.10.3 (owner W776; model-memory inspection, section 3): the enhancer is released also when
+                # enhancing fails. A failure of the release itself is logged only, so the run's own error goes on.
+                try:
+                    enhancer.cleanup()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Speech enhancer release after a failed enhancement failed", exc_info=True)
+                raise
 
             # VRAM Block 1 cleanup — release enhancer before loading ASR
             enhancer.cleanup()
@@ -1086,9 +1116,18 @@ class QwenPipeline(BasePipeline):
                 self.degradations.append(self._subtitle_pipeline.alignment_partial)
             else:
                 self.notes.append(self._subtitle_pipeline.alignment_partial)
+        # 1.10.3 (owner W751 B1 3; the GGUF pipelines' words, W764 2 texts sheet item 2): scenes whose speech segmenter
+        # failed are named in the run summary.
+        _failed = getattr(self._subtitle_pipeline, "segmenter_failed_scenes", 0)
+        if _failed:
+            self.notes.append(f"ChronosJAV: the speech segmenter failed on {_failed} scene(s); their speech was not "
+                              f"transcribed.")
         # The timing model (1.10.0, item 12): the subtitles are kept, unsplit; a degradation, as before.
         if getattr(self._subtitle_pipeline, "timing_unavailable", None):
             self.degradations.append(self._subtitle_pipeline.timing_unavailable)
+        # 1.10.3 (owner W776, text approved): the timing model failed on some VAD groups: a note; the file stays done.
+        if getattr(self._subtitle_pipeline, "timing_partial", None):
+            self.notes.append(self._subtitle_pipeline.timing_partial)
 
         # The last save-point (owner W462, W463 C1): the subtitles before the clean-up (Phases 6-8), so a failure
         # there keeps them too. It replaces the earlier ones.
@@ -1349,6 +1388,7 @@ class QwenPipeline(BasePipeline):
             )
 
         final_srt_path = self.output_dir / f"{media_basename}.{self.lang_code}.whisperjav.srt"
+        gate.report_file()   # 1.10.3 subtitle sanitization gate (relaxed): the file's line
 
         if num_subtitles > 0:
             shutil.copy2(stitched_srt_path, final_srt_path)

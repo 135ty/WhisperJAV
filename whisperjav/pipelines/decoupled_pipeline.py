@@ -404,6 +404,11 @@ class DecoupledPipeline(BasePipeline):
         # than only in the log. Reset per file -- the pipeline object is reused
         # across the whole run.
         self.degradations = []
+        self.notes = []   # 1.10.3: notes for the run summary, as ChronosJAV and the GGUF pipelines have
+        # 1.10.3 subtitle sanitization gate: this file's count of lines kept for the pass-through words starts at 0
+        # (its text cleaner adds to it; said where Phase 8 would run, with relaxed).
+        from whisperjav.modules import subs_sanitization_gate as gate
+        gate.reset_file()
         input_file = Path(media_info["path"])
         media_basename = media_info["basename"]
         pipeline_start = time.time()
@@ -465,8 +470,10 @@ class DecoupledPipeline(BasePipeline):
         scene_detector_kwargs = {"method": self.scene_method}
 
         if self.safe_chunking:
-            scene_detector_kwargs["min_duration"] = self.scene_min_duration
+            # 1.10.3 (owner W808 D1, W813 Q4): the minimum for every scene detector; each joins a shorter piece to its
+            # neighbour (auditok and silero too since 1.10.3; before, they dropped it with its speech).
             scene_detector_kwargs["max_duration"] = self.scene_max_duration
+            scene_detector_kwargs["min_duration"] = self.scene_min_duration
             logger.info(
                 "[DecoupledPipeline PID %s] Phase 2: Safe chunking (min=%.0fs, max=%.0fs)",
                 os.getpid(), self.scene_min_duration, self.scene_max_duration,
@@ -536,12 +543,21 @@ class DecoupledPipeline(BasePipeline):
             def _enhancement_progress(scene_num, total, scene_name):
                 logger.debug(f"Enhancing scene {scene_num}/{total}: {scene_name}")
 
-            enhanced_paths = enhance_scenes(
-                scene_paths, enhancer, self.temp_dir,
-                progress_callback=_enhancement_progress,
-                degradations=self.degradations,
-            )
-            original_16k_paths = resample_scenes(scene_paths, self.temp_dir)
+            try:
+                enhanced_paths = enhance_scenes(
+                    scene_paths, enhancer, self.temp_dir,
+                    progress_callback=_enhancement_progress,
+                    degradations=self.degradations,
+                )
+                original_16k_paths = resample_scenes(scene_paths, self.temp_dir)
+            except BaseException:
+                # 1.10.3 (owner W776; model-memory inspection, section 3): the enhancer is released also when
+                # enhancing fails. A failure of the release itself is logged only, so the run's own error goes on.
+                try:
+                    enhancer.cleanup()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Speech enhancer release after a failed enhancement failed", exc_info=True)
+                raise
 
             # VRAM Block 1 cleanup — release enhancer before loading ASR
             enhancer.cleanup()
@@ -570,11 +586,20 @@ class DecoupledPipeline(BasePipeline):
             def _enhancement_progress(scene_num, total, scene_name):
                 logger.debug(f"Enhancing scene {scene_num}/{total}: {scene_name}")
 
-            scene_paths = enhance_scenes(
-                scene_paths, enhancer, self.temp_dir,
-                progress_callback=_enhancement_progress,
-                degradations=self.degradations,
-            )
+            try:
+                scene_paths = enhance_scenes(
+                    scene_paths, enhancer, self.temp_dir,
+                    progress_callback=_enhancement_progress,
+                    degradations=self.degradations,
+                )
+            except BaseException:
+                # 1.10.3 (owner W776; model-memory inspection, section 3): the enhancer is released also when
+                # enhancing fails. A failure of the release itself is logged only, so the run's own error goes on.
+                try:
+                    enhancer.cleanup()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Speech enhancer release after a failed enhancement failed", exc_info=True)
+                raise
 
             # VRAM Block 1 cleanup — release enhancer before loading ASR
             enhancer.cleanup()
@@ -683,6 +708,12 @@ class DecoupledPipeline(BasePipeline):
         # A failed aligner load no longer ends the job (#436); say so in the summary.
         if getattr(self._subtitle_pipeline, "alignment_unavailable", None):
             self.degradations.append(self._subtitle_pipeline.alignment_unavailable)
+        # 1.10.3 (owner W751 B1 3; the GGUF pipelines' words, W764 2 texts sheet item 2): scenes whose speech segmenter
+        # failed (the VAD-grouped framer) are named in the run summary.
+        _failed = getattr(self._subtitle_pipeline, "segmenter_failed_scenes", 0)
+        if _failed:
+            self.notes.append(f"Decoupled: the speech segmenter failed on {_failed} scene(s); their speech was not "
+                              f"transcribed.")
 
         # Convert to Phase 6 format: (WhisperResult, scene_idx)
         scene_results: List[Tuple[Optional[stable_whisper.WhisperResult], int]] = []
@@ -800,6 +831,7 @@ class DecoupledPipeline(BasePipeline):
         # ==============================================================
         logger.info("[DecoupledPipeline PID %s] Phase 8: Skipped (sanitizer not yet implemented for generic pipeline)", os.getpid())
         phase8_start = time.time()
+        gate.report_file()   # 1.10.3 subtitle sanitization gate (relaxed): the file's line
 
         final_srt_path = self.output_dir / f"{media_basename}.{self.lang_code}.whisperjav.srt"
 
@@ -867,6 +899,7 @@ class DecoupledPipeline(BasePipeline):
         # the same way: the plain path, the async path, and a pass running in
         # its own process (agreed error-handling table, 2026-09-17).
         master_metadata["summary"]["degradations"] = list(getattr(self, "degradations", None) or [])
+        master_metadata["summary"]["notes"] = list(getattr(self, "notes", None) or [])
 
         logger.info(
             "[DecoupledPipeline PID %s] Complete: %s (%d subtitles in %s)",

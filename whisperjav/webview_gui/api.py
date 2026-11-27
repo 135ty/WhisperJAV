@@ -26,6 +26,7 @@ from whisperjav.utils.process_manager import (
     PSUTIL_AVAILABLE,
 )
 from whisperjav.config.qwen3_whisperseg_vad import QWEN3_WHISPERSEG_DEFAULTS
+from whisperjav.utils.progress_markers import GUI_MARKERS_ENV, parse_progress_marker, parse_transcribe_marker
 
 
 # Determine REPO_ROOT for module resolution
@@ -119,6 +120,48 @@ def _with_device_cpu(args: List[str]) -> List[str]:
     return out + ["--device", "cpu"]
 
 
+# 1.10.3 (owner W751 B1 5): an API key is shown masked wherever a command is printed in the GUI console (and returned
+# to the page), so a console pasted into an issue holds no key (#304). The process still gets the real key.
+KEY_FLAGS = ("--translate-api-key", "--api-key")
+MASKED_KEY = "********"
+
+
+def display_command(program: str, args: List[str]) -> str:
+    """The command as the GUI console shows it: arguments with a space quoted, the value of a key flag masked."""
+    def quote_arg(a: str) -> str:
+        return f'"{a}"' if (" " in a or "\t" in a) else a
+
+    shown, mask_next = [], False
+    for a in args:
+        if mask_next:
+            shown.append(MASKED_KEY)
+            mask_next = False
+            continue
+        flag, eq, _value = a.partition("=")
+        if eq and flag in KEY_FLAGS:
+            shown.append(f"{flag}={MASKED_KEY}")
+            continue
+        mask_next = a in KEY_FLAGS
+        shown.append(a)
+    return program + " " + " ".join(quote_arg(a) for a in shown)
+
+
+# 1.10.3 (owner W749 4; texts sheet item 9, W769): the console's Copy button copies the console's text with every API
+# key in it shown as MASKED_KEY, so a console pasted into an issue holds no key (#304). Three kinds are masked: the
+# value after a key flag (a line a program printed itself, not through display_command), the keys typed into the
+# GUI's key boxes (passed by the page), and strings in the form of the providers' keys.
+_KEY_FLAG_VALUE = re.compile(r"(--(?:translate-)?api-key)(=|\s+)(\"[^\"]*\"|'[^']*'|\S+)")
+_KEY_SHAPES = re.compile(r"(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_\-]{16,}|gsk_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_\-]{30,})")
+
+
+def mask_keys(text: str, known_keys=()) -> str:
+    """``text`` with every API key in it replaced by MASKED_KEY."""
+    text = _KEY_FLAG_VALUE.sub(lambda m: m.group(1) + m.group(2) + MASKED_KEY, text or "")
+    # Longest first, so a key that contains another is masked whole. Short values are not keys.
+    for key in sorted({k.strip() for k in known_keys or () if k and len(k.strip()) >= 8}, key=len, reverse=True):
+        text = text.replace(key, MASKED_KEY)
+    return _KEY_SHAPES.sub(MASKED_KEY, text)
+
 
 # The pass pipelines (GUI values) that keep one track: balanced finds the speech inside faster-whisper on the audio it
 # transcribes (the flag is refused there), the others run no separate speech segmenter.
@@ -186,6 +229,7 @@ class WhisperJAVAPI:
         self.process: Optional[subprocess.Popen] = None
         self.status = "idle"  # idle, running, completed, cancelled, error
         self.exit_code: Optional[int] = None
+        self._reset_transcribe_progress_state()
 
         # Log streaming
         self.log_queue: queue.Queue = queue.Queue()
@@ -212,6 +256,13 @@ class WhisperJAVAPI:
         self._start_lock = threading.Lock()
         self._translate_start_lock = threading.Lock()
         self._closing = False
+
+    def console_text_for_copy(self, text: str, known_keys: Optional[List[str]] = None) -> Dict[str, Any]:
+        """The console's text as the Copy button puts it on the clipboard: API keys masked (1.10.3, W749 4)."""
+        try:
+            return {"success": True, "text": mask_keys(text or "", known_keys or [])}
+        except Exception as e:  # noqa: BLE001 - the page then copies nothing
+            return {"success": False, "error": str(e)}
 
     def _end_runs_on_close(self, wait_s: float = 30.0) -> List[int]:
         """End every run this window started; called when the window has closed (1.10.2, owner W647 3).
@@ -358,6 +409,9 @@ class WhisperJAVAPI:
         _fail_on = [s for s in ("empty", "suspect") if options.get(f"fail_on_{s}", False)]
         if _fail_on:
             args += ["--fail-on", ",".join(_fail_on)]
+        # 1.10.3 (owner W753 CL2, W754): the subtitle sanitization gate (Advanced Options); strict, the default, adds nothing.
+        if options.get("subs_sanitization_gate") == "relaxed":
+            args += ["--subs-sanitization-gate", "relaxed"]
 
         # Per-scene ASR telemetry is on by default; the checkbox only opts out.
         if options.get('asr_telemetry', True) is False:
@@ -498,6 +552,9 @@ class WhisperJAVAPI:
         _fail_on = [s for s in ("empty", "suspect") if options.get(f"fail_on_{s}", False)]
         if _fail_on:
             args += ["--fail-on", ",".join(_fail_on)]
+        # 1.10.3 (owner W753 CL2, W754): the subtitle sanitization gate (Advanced Options); strict, the default, adds nothing.
+        if options.get("subs_sanitization_gate") == "relaxed":
+            args += ["--subs-sanitization-gate", "relaxed"]
 
         # Per-scene ASR telemetry is on by default; the checkbox only opts out.
         if options.get('asr_telemetry', True) is False:
@@ -621,13 +678,11 @@ class WhisperJAVAPI:
             # Force UTF-8 stdio in the child so logging can print ✓ and JP chars
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
+            env[GUI_MARKERS_ENV] = "1"  # the CLI prints progress markers only for GUI runs
             env["PYTHONIOENCODING"] = "utf-8:replace"
 
             # Log command for debugging
-            def quote_arg(a: str) -> str:
-                return f'"{a}"' if (" " in a or "\t" in a) else a
-
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = display_command("whisperjav.main", args)   # an API key shown masked (1.10.3)
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -648,6 +703,7 @@ class WhisperJAVAPI:
             self.exit_code = None
             self._process_started_at = time.time()
             self._run_summary = None
+            self._reset_transcribe_progress_state()
 
             # Start log streaming thread
             self._stream_thread = threading.Thread(
@@ -744,6 +800,15 @@ class WhisperJAVAPI:
                 "message": f"Failed to cancel process: {e}"
             }
 
+    def _reset_transcribe_progress_state(self):
+        """Clear the per-file transcription progress fields parsed from stdout markers."""
+        self._transcribe_current_file = None
+        self._transcribe_files_current = 0
+        self._transcribe_files_total = 0
+        self._transcribe_pass_number = None
+        self._transcribe_pass_total = None
+        self._transcribe_scene_progress = None
+
     def get_process_status(self) -> Dict[str, Any]:
         """
         Get current process status.
@@ -777,6 +842,13 @@ class WhisperJAVAPI:
             "exit_code": self.exit_code,
             "has_logs": not self.log_queue.empty(),
             "run_summary": self._run_summary if self.status in ("completed", "error") else None,
+            "current_file": self._transcribe_current_file,
+            "files_current": self._transcribe_files_current,
+            "files_total": self._transcribe_files_total,
+            "pass_number": self._transcribe_pass_number,
+            "pass_total": self._transcribe_pass_total,
+            # None until the first scene percent arrives, so the GUI keeps its moving bar.
+            "progress": self._transcribe_scene_progress,
         }
         # A run that ended without a run summary: the reason it printed, for the dialog (22.9.2).
         if self.status == "error" and self._run_summary is None:
@@ -886,8 +958,20 @@ class WhisperJAVAPI:
         try:
             if self.process and self.process.stdout:
                 for line in self.process.stdout:
+                    # Overall-progress markers drive the bar and are kept out of the log.
+                    pct = parse_progress_marker(line)
+                    if pct is not None:
+                        self._transcribe_scene_progress = pct
+                        continue
                     self.log_queue.put(line)
                     self._output_tail.append(line)
+                    parsed = parse_transcribe_marker(line)
+                    if parsed:
+                        self._transcribe_current_file = parsed["name"]
+                        self._transcribe_files_current = parsed["current"]
+                        self._transcribe_files_total = parsed["total"]
+                        self._transcribe_pass_number = parsed["pass_number"]
+                        self._transcribe_pass_total = parsed["pass_total"]
         except Exception as e:
             self.log_queue.put(f"\n[ERROR] Log streaming error: {e}\n")
         finally:
@@ -959,8 +1043,10 @@ class WhisperJAVAPI:
         # File filters must be a list/tuple of filter strings. A single string will be
         # iterated character-by-character by pywebview and cause parse errors (e.g., 'M').
         # Use semicolon-separated patterns without spaces for compatibility.
+        # The same list a run takes (1.10.3, owner W750 A7; modules/media_discovery.py SUPPORTED_EXTENSIONS).
+        from whisperjav.modules.media_discovery import media_file_filter
         file_types = [
-            'Media Files (*.mp4;*.mkv;*.avi;*.flv;*.wmv;*.webm;*.mpg;*.mpeg;*.ts;*.mp3;*.wav;*.aac;*.m4a;*.m4b;*.flac;*.ogg;*.opus)',
+            media_file_filter(),
             'All Files (*.*)'
         ]
 
@@ -1350,7 +1436,7 @@ class WhisperJAVAPI:
             "widget": "slider", "min": 1.0, "max": 60.0, "step": 1.0,
             "data_type": "float", "label": "Max Speech (s)", "group": "grouping",
             "description": "A speech chunk longer than this is split. A subtitle-length "
-                           "knob: it does not change how fast the recognizer runs.",
+                           "knob: it does not change how fast the ASR model runs.",
         },
         "speech_pad_ms": {
             "widget": "spinner", "min": 0, "max": 2000, "step": 50,
@@ -1977,13 +2063,11 @@ class WhisperJAVAPI:
             # Force UTF-8 stdio
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
+            env[GUI_MARKERS_ENV] = "1"  # the CLI prints progress markers only for GUI runs
             env["PYTHONIOENCODING"] = "utf-8:replace"
 
             # Log command
-            def quote_arg(a: str) -> str:
-                return f'"{a}"' if (" " in a or "\t" in a) else a
-
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = display_command("whisperjav.main", args)   # an API key shown masked (1.10.3)
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -2004,6 +2088,7 @@ class WhisperJAVAPI:
             self.exit_code = None
             self._process_started_at = time.time()
             self._run_summary = None
+            self._reset_transcribe_progress_state()
 
             # Start log streaming thread
             self._stream_thread = threading.Thread(
@@ -2093,6 +2178,9 @@ class WhisperJAVAPI:
         _fail_on = [s for s in ("empty", "suspect") if options.get(f"fail_on_{s}", False)]
         if _fail_on:
             args += ["--fail-on", ",".join(_fail_on)]
+        # 1.10.3 (owner W753 CL2, W754): the subtitle sanitization gate (Advanced Options); strict, the default, adds nothing.
+        if options.get("subs_sanitization_gate") == "relaxed":
+            args += ["--subs-sanitization-gate", "relaxed"]
 
         # Per-scene ASR telemetry is on by default; the checkbox only opts out.
         if options.get('asr_telemetry', True) is False:
@@ -2327,7 +2415,8 @@ class WhisperJAVAPI:
           segmenters; Max Speech Duration for Silero v3.1/v4.0 and None; the VAD
           Threshold for None.
         - anime-whisper's pipeline values (Frame Gap, Max Group, Start/End Pad)
-          come from its per-sensitivity table, as in a run; its Silence Before
+          come from its per-sensitivity table with WhisperSeg and from the
+          segmenter's own preset otherwise (1.10.3), as in a run; its Silence Before
           Each Window is 0 with Silero (2026-10-09). Qwen3-ASR with WhisperSeg
           shows End Pad 0 (2026-10-09).
         Balanced is the fallback for an unknown sensitivity.
@@ -2337,8 +2426,8 @@ class WhisperJAVAPI:
             return result
         audio = result["schema"]["audio"]
         if generator_backend == "anime-whisper":
-            from whisperjav.config.anime_whisper_vad import (
-                anime_leading_silence_default, anime_whisperseg_defaults)
+            from whisperjav.config.anime_whisper_vad import anime_leading_silence_default
+            from whisperjav.config.chronosjav_vad import anime_whisper_group_defaults
             # v1.9.4 (owner, 2026-10-06): the lead-in silence and its off switch (0);
             # 0 by default with Silero (owner, 2026-10-09), as a run uses it.
             result["schema"]["generation"]["leading_silence_ms"] = {
@@ -2350,11 +2439,17 @@ class WhisperJAVAPI:
                 "min": 0, "max": 500, "step": 50,
                 "default": anime_leading_silence_default(segmenter),
             }
-            aw = anime_whisperseg_defaults(sensitivity)
-            audio["chunk_threshold_ms"]["default"] = int(round(aw["chunk_threshold_s"] * 1000))
-            audio["max_group_duration"]["default"] = aw["max_group_duration_s"]
-            audio["vad_start_pad"]["default"] = int(aw["start_pad_ms"])
-            audio["vad_end_pad"]["default"] = int(aw["end_pad_ms"])
+            # As a run takes them (1.10.3, owner W753 CL3): the anime-whisper table with WhisperSeg, otherwise the
+            # segmenter's own preset (config/chronosjav_vad.py anime_whisper_group_defaults).
+            aw = anime_whisper_group_defaults(segmenter, sensitivity)
+            if "chunk_threshold_s" in aw:
+                audio["chunk_threshold_ms"]["default"] = int(round(aw["chunk_threshold_s"] * 1000))
+            if "max_group_duration_s" in aw:
+                audio["max_group_duration"]["default"] = aw["max_group_duration_s"]
+            if "start_pad_ms" in aw:
+                audio["vad_start_pad"]["default"] = int(aw["start_pad_ms"])
+            if "end_pad_ms" in aw:
+                audio["vad_end_pad"]["default"] = int(aw["end_pad_ms"])
             # 1.10.2 (guide point d): anime-whisper always runs its own text cleaner (qwen_pipeline.py: the cleaner
             # follows the model; the Qwen3 cleaner is off), so the menu showed "Passthrough (no cleaning)" wrongly and
             # its choice had no effect. One entry, named for what runs; the value sent stays "passthrough" (unchanged).
@@ -2584,7 +2679,7 @@ class WhisperJAVAPI:
                     "scene_min_duration": {
                         "type": "slider",
                         "label": "Min Duration",
-                        "description": "Minimum scene length (default: 12s)",
+                        "description": "Shortest scene: a shorter piece is joined to its neighbour (default: 12 s)",
                         "group": "scene_bounds",
                         "min": 5, "max": 60, "step": 1,
                         "default": 12,
@@ -3032,8 +3127,8 @@ class WhisperJAVAPI:
                                         scene_detector: str = None) -> Dict[str, Any]:
         """The values a CrispASR pass runs with, for its Customize window (design 22.9.1; owner W214 2,
         W232 8): the Segmenter tab as segmenter_settings() resolves them, the Scene tab as the pipeline
-        sets its scene detector (semantic with the pipeline's minimum, 12 s, MOSS-CrispASR 90 s, W482; auditok and
-        silero their own minimum; the pipeline's longest scene, 48 s, MOSS-CrispASR 240 s; rscn the values of its
+        sets its scene detector (semantic, auditok and silero with the pipeline's minimum, 12 s, MOSS-CrispASR 90 s,
+        W482, W813 Q4; the pipeline's longest scene, 48 s, MOSS-CrispASR 240 s; rscn the values of its
         preset for the tab's controls, 1.10.1, owner W455), and for MOSS-CrispASR its MOSS tab (1.10.1, W428 I1 4:
         crispasr/moss_prompt.py; "model": schema and values; None for the other pipelines).
         Light: no PyTorch, no CrispASR."""
@@ -3060,7 +3155,9 @@ class WhisperJAVAPI:
                 from whisperjav.modules.scene_detection_backends.silero_backend import SileroSceneDetector
                 build = (SileroSceneDetector._build_silero_config if method == "silero"
                          else AuditokSceneDetector._build_config_from_kwargs)
-                for key, value in dataclasses.asdict(build({"max_duration": longest})).items():
+                shortest = scene_min_s_for(pipeline)   # 1.10.3 (W813 Q4): joined, not dropped, so given to all
+                for key, value in dataclasses.asdict(build({"max_duration": longest,
+                                                            "min_duration": shortest})).items():
                     scene[key] = value
                     if not key.endswith("_s"):
                         scene[key + "_s"] = value  # the spelling the Scene tab's controls use
@@ -3147,13 +3244,11 @@ class WhisperJAVAPI:
             # Force UTF-8 stdio
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
+            env[GUI_MARKERS_ENV] = "1"  # the CLI prints progress markers only for GUI runs
             env["PYTHONIOENCODING"] = "utf-8:replace"
 
             # Log command
-            def quote_arg(a: str) -> str:
-                return f'"{a}"' if (" " in a or "\t" in a) else a
-
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = display_command("whisperjav.main", args)   # an API key shown masked (1.10.3)
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -3174,6 +3269,7 @@ class WhisperJAVAPI:
             self.exit_code = None
             self._process_started_at = time.time()
             self._run_summary = None
+            self._reset_transcribe_progress_state()
 
             # Start log streaming thread
             self._stream_thread = threading.Thread(
@@ -3694,6 +3790,9 @@ class WhisperJAVAPI:
         _fail_on = [s for s in ("empty", "suspect") if config.get(f"fail_on_{s}", False)]
         if _fail_on:
             args += ["--fail-on", ",".join(_fail_on)]
+        # 1.10.3 (owner W753 CL2, W754): the subtitle sanitization gate (Advanced Options); strict, the default, adds nothing.
+        if config.get("subs_sanitization_gate") == "relaxed":
+            args += ["--subs-sanitization-gate", "relaxed"]
 
         # Per-scene ASR telemetry is on by default; the checkbox only opts out.
         if config.get('asr_telemetry', True) is False:
@@ -4045,6 +4144,7 @@ class WhisperJAVAPI:
             self._translate_log_queue: queue.Queue = queue.Queue()
             self._translate_thread: Optional[threading.Thread] = None
             self._translate_files_total = 0
+            self._translate_files_current = 0
             self._translate_files_completed = 0
             self._translate_current_file = None
 
@@ -4245,6 +4345,7 @@ class WhisperJAVAPI:
         "remember_settings":         "rememberSettings",
         "fail_on_empty":             "failOnEmpty",
         "fail_on_suspect":           "failOnSuspect",
+        "subs_sanitization_gate":    "subsSanitizationGate",   # 1.10.3 (owner W753 CL2, W754; name W772)
         "asr_telemetry":             "asrTelemetry",
         "model_refresh_audio_minutes": "modelRefreshAudioMinutes",
         "temp_dir":                  "tempDir",
@@ -4505,11 +4606,18 @@ class WhisperJAVAPI:
 
             try:
                 with urllib.request.urlopen(req, timeout=10) as response:
-                    return {
-                        "success": True,
-                        "message": f"Connected to {provider}",
-                        "status_code": response.status
-                    }
+                    status_code = response.status
+                # 1.10.3 (owner W624 A): the chat models the provider lists for this key, read again on every test;
+                # the page adds them to the model menu.
+                from whisperjav.translate.providers import PROVIDER_NAMES, fetch_model_ids
+                return {
+                    "success": True,
+                    "message": f"Connected to {provider}",
+                    "status_code": status_code,
+                    "models": fetch_model_ids(provider, key, cache=False) or [],
+                    # 1.10.3 (owner W772): the name the provider menu shows, for the menu heading and console line
+                    "provider_name": PROVIDER_NAMES.get(provider, provider),
+                }
             except urllib.error.HTTPError as e:
                 try:
                     body = e.read().decode("utf-8", "replace")
@@ -4712,6 +4820,7 @@ class WhisperJAVAPI:
 
         # Reset progress tracking
         self._translate_files_total = 0
+        self._translate_files_current = 0
         self._translate_files_completed = 0
         self._translate_current_file = None
 
@@ -4842,6 +4951,7 @@ class WhisperJAVAPI:
                     # Parse progress: "Translating [1/3]: file_a.srt"
                     m = re.search(r'Translating \[(\d+)/(\d+)\]:\s+(.+)', line)
                     if m:
+                        self._translate_files_current = int(m.group(1))
                         self._translate_files_total = int(m.group(2))
                         self._translate_current_file = m.group(3).strip()
                     # Parse completion: "Complete: file_a.english.srt"
@@ -4927,6 +5037,7 @@ class WhisperJAVAPI:
             "status": self._translate_status,
             "progress": progress,
             "current_file": getattr(self, '_translate_current_file', None),
+            "files_current": getattr(self, '_translate_files_current', 0),
             "files_completed": files_completed,
             "files_total": files_total,
             "has_logs": not self._translate_log_queue.empty(),
