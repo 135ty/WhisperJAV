@@ -9708,24 +9708,73 @@ const SettingsPersistence = {
             console.warn('Failed to save GUI settings:', e);
         }
     },
-    // v1.9.3 (D1): deliberately does NOT restore the two preset names, though collectAll
-    // still saves them for the work below.
+    // v1.9.3 (D1), implemented (fork): restores the two preset labels collectAll saves.
     //
-    // An earlier version of this set EnsembleManager.state.pass1/2.presetName from the
-    // saved settings. That is wrong on its own: updateBadges() (EnsembleManager, ~line
-    // 2256) derives the green badge, the "Edit Parameters" button and the modal's
-    // [Custom] title from presetName alone, while the parameters a preset names live in
-    // passState.params -- which this cannot restore. The result was a GUI reporting that
-    // preset X was in force when params was null and a run would have used defaults.
-    // It also resurrected a cleared preset: Reset to Defaults nulls presetName but does
-    // not rewrite the saved settings, so the old name came back at the next restart.
+    // Restoring the label honestly means restoring the values it names: the preset is
+    // loaded through the presets API and its params applied to passState.params —
+    // the state half of loadPresetIntoModal, without the modal (none is open at
+    // startup). The dropdown values themselves need no restoring: applyToForm already
+    // put them back from the same settings file, and every dropdown change that could
+    // desynchronize them (pipeline, sensitivity, segmenter, scene) clears presetName
+    // before the next save, so a saved preset name implies the form matched the preset.
     //
-    // Restoring the label honestly means restoring the values it names -- loading the
-    // preset through the presets API and applying it to passState.params. That is the
-    // Customize-modal half of D1 and is not done here. Until then no label is restored,
-    // so the badge tells the truth: after a restart the pass is on defaults.
-    async restorePresets(_settings) {
-        return;
+    // A preset whose pipeline does not match the restored pass is skipped with a
+    // warning: the pass was switched after the preset was saved (the switch also
+    // cleared the state, but the settings file can be older), and applying another
+    // pipeline's params would send them to the wrong engine.
+    async restorePresets(settings) {
+        if (!settings || typeof EnsembleManager === 'undefined') return;
+        for (const [passKey, settingsKey] of [['pass1', 'pass1Preset'], ['pass2', 'pass2Preset']]) {
+            const name = settings[settingsKey];
+            if (!name) continue;
+            const passState = EnsembleManager.state[passKey];
+            if (!passState) continue;
+
+            let preset = null;
+            try {
+                const res = await pywebview.api.load_preset(name);
+                if (res && res.success && res.preset) preset = res.preset;
+            } catch (e) {
+                console.warn('Failed to load preset at startup:', name, e);
+            }
+            if (!preset) {
+                ConsoleManager.log(
+                    `The saved preset "${name}" could not be loaded, so ${passKey} starts on its pipeline defaults.`,
+                    'warn');
+                continue;
+            }
+
+            // Pipeline match, same flags loadPresetIntoModal uses to detect a type change.
+            const matches = (preset.pipeline === passState.pipeline)
+                && (passState.isTransformers === !!preset.isTransformers)
+                && (passState.isQwen === !!preset.isQwen)
+                && (passState.isAnimeWhisper === !!preset.isAnimeWhisper)
+                && (passState.isCohere === !!preset.isCohere)
+                && !passState.isXxl;   // XXL has no Customize modal, so no preset can be in force
+            if (!matches) {
+                ConsoleManager.log(
+                    `The saved preset "${name}" belongs to another pipeline, so it is not restored onto ${passKey}.`,
+                    'warn');
+                continue;
+            }
+
+            // The params are what a restart loses. Same 1.10.2 default rule as
+            // loadPresetIntoModal (owner W596 3): a preset saved before 1.10.2 holds
+            // the old enhance_for_vad default and is read as not set.
+            const savedBefore1102 = !preset.schemaVersion || preset.schemaVersion === '1.0.0';
+            passState.customized = true;
+            passState.params = preset.params || null;
+            passState.presetName = name;
+            passState.framer = preset.framer || passState.framer;
+            passState.dspEffects = preset.dspEffects || null;
+            passState.enhanceForVad = (savedBefore1102 ? undefined : preset.enhanceForVad) ?? true;
+            // A CrispASR preset restores its Timing tab value; other pipelines have none.
+            passState.isCrispasr = EnsembleManager.isCrispasrPipeline(passState.pipeline);
+            const savedTiming = preset.wordTimestamps;
+            passState.wordTimestamps = (passState.isCrispasr && (savedTiming === 'model' || savedTiming === 'aligner'))
+                ? savedTiming : null;
+        }
+        EnsembleManager.updateBadges();
     },
 };
 

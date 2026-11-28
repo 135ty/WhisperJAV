@@ -16,7 +16,8 @@
     "last_language": "japanese",
     "show_console": true,
     "byop": {
-      "xxl_extra_args": "--verbose True --standard_asia"
+      "xxl_extra_args": "--verbose True --standard_asia --compute_type int8_float16 --beep_off",
+      "xxl_exe_path": "D:\\Portable\\Faster-Whisper-XXL\\faster-whisper-xxl.exe"
     }
   }
 }
