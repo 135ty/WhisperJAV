@@ -6869,16 +6869,22 @@ const EnsembleManager = {
             const prefix = passKey;
 
             // Detect pipeline type change.
-            // getPipelineType signature mirrors handlePipelineChange's local helper —
-            // 4-arg form (isT, isQ, isAW, isC) so cohere preset round-trips correctly.
-            const getPipelineType = (isT, isQ, isAW, isC) =>
-                isT ? 'transformers' : (isAW ? 'anime-whisper' : (isC ? 'cohere' : (isQ ? 'qwen' : 'legacy')));
-            const oldType = getPipelineType(passState.isTransformers, passState.isQwen, passState.isAnimeWhisper, passState.isCohere);
+            // getPipelineType signature mirrors handlePipelineChange's local helper, INCLUDING
+            // the CrispASR and XXL arms. The old 4-arg form (isT, isQ, isAW, isC) mapped a
+            // cohere-crispasr (or any crispasr) preset onto 'legacy' — for a crispasr pass
+            // isCohere is false — so loading one swapped the model combobox onto the legacy
+            // Whisper list and swapModelOptions overwrote the saved model with large-v2/v3
+            // (owner-reported: cohere-crispasr row showed the Whisper models after a preset load).
+            const getPipelineType = (isT, isQ, isAW, isC, pipeline, isX) =>
+                isX ? 'xxl' : (isT ? 'transformers' : (isAW ? 'anime-whisper' : (isC ? 'cohere'
+                    : ((pipeline && this.isCrispasrPipeline(pipeline)) ? pipeline
+                        : (isQ ? 'qwen' : 'legacy')))));
+            const oldType = getPipelineType(passState.isTransformers, passState.isQwen, passState.isAnimeWhisper, passState.isCohere, passState.pipeline, passState.isXxl);
             const presetIsTransformers = !!preset.isTransformers;
             const presetIsQwen = !!preset.isQwen;
             const presetIsAnimeWhisper = !!preset.isAnimeWhisper;
             const presetIsCohere = !!preset.isCohere;
-            const newType = getPipelineType(presetIsTransformers, presetIsQwen, presetIsAnimeWhisper, presetIsCohere);
+            const newType = getPipelineType(presetIsTransformers, presetIsQwen, presetIsAnimeWhisper, presetIsCohere, preset.pipeline, false);
 
             // Apply ALL preset fields to state
             if (preset.pipeline) passState.pipeline = preset.pipeline;
@@ -10011,13 +10017,19 @@ const ComboManager = {
         const passState = em.state[passKey];
         const prefix = passKey;
 
-        // Pipeline type change detection (same 4-flag form as loadPresetIntoModal)
-        const getPipelineType = (isT, isQ, isAW, isC) =>
-            isT ? 'transformers' : (isAW ? 'anime-whisper' : (isC ? 'cohere' : (isQ ? 'qwen' : 'legacy')));
-        const oldType = getPipelineType(passState.isTransformers, passState.isQwen, passState.isAnimeWhisper, passState.isCohere);
+        // Pipeline type change detection. Same 6-arm form as handlePipelineChange,
+        // not the old 4-flag one: a cohere-crispasr (or any crispasr) combo has
+        // isCohere=false, so the 4-flag form typed it 'legacy' and the
+        // newType==='legacy' arm below rebuilt the combobox with the legacy Whisper
+        // models, overwriting the pass's saved crispasr model (owner-reported bug).
+        const getPipelineType = (isT, isQ, isAW, isC, pipeline, isX) =>
+            isX ? 'xxl' : (isT ? 'transformers' : (isAW ? 'anime-whisper' : (isC ? 'cohere'
+                : ((pipeline && em.isCrispasrPipeline(pipeline)) ? pipeline
+                    : (isQ ? 'qwen' : 'legacy')))));
+        const oldType = getPipelineType(passState.isTransformers, passState.isQwen, passState.isAnimeWhisper, passState.isCohere, passState.pipeline, passState.isXxl);
         const isT = !!saved.isTransformers, isQ = !!saved.isQwen;
         const isAW = !!saved.isAnimeWhisper, isC = !!saved.isCohere;
-        const newType = getPipelineType(isT, isQ, isAW, isC);
+        const newType = getPipelineType(isT, isQ, isAW, isC, saved.pipeline, !!saved.isXxl);
 
         // Apply ALL saved fields to state (combos are stored verbatim, so read
         // them back verbatim; enhanceForVad defaults true like 1.10.2+ presets)
