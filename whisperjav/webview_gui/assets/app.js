@@ -7174,6 +7174,11 @@ const EnsembleManager = {
             config.translate_actress = translateSettings.actress || null;
             config.translate_plot = translateSettings.plot || null;
             config.translate_endpoint = translateSettings.customEndpoint || null;
+            // The linked "Name subtitles after the video" checkbox (Ensemble tab).
+            // Both it and the translator tab's copy are kept equal by
+            // bindMatchVideoNameLink(), so reading either gives the same answer.
+            config.match_video_name =
+                document.getElementById('ensembleMatchVideoName')?.checked || false;
         }
 
         return config;
@@ -9109,6 +9114,11 @@ const TranslateIntegrationManager = {
         // available from the Ensemble tab only; giving the Transcription tab its own
         // controls is a GUI design job parked for the 1.10.x release (owner, 2026-09-16).
 
+        // Keep the two "Name subtitles after the video" checkboxes (Ensemble tab's
+        // ensembleMatchVideoName and the AI Subtitle Translate tab's
+        // translatorMatchVideoName) equal: ticking either ticks both.
+        this.bindMatchVideoNameLink();
+
         // Bind checkbox handlers for Ensemble Mode
         const ensembleCheckbox = document.getElementById('ensembleTranslateAfter');
         const ensembleSettings = document.getElementById('ensembleTranslateSettings');
@@ -9136,6 +9146,26 @@ const TranslateIntegrationManager = {
         //  and the Ensemble target is read from TranslationSettingsModal, so it is gone.)
 
         console.log('TranslateIntegrationManager initialized');
+    },
+
+    /**
+     * Link the two "Name subtitles after the video" checkboxes: the Ensemble
+     * tab's ensembleMatchVideoName and the AI Subtitle Translate tab's
+     * translatorMatchVideoName. Ticking either sets both, so the setting is
+     * one shared state whichever tab a run is started from.
+     */
+    bindMatchVideoNameLink() {
+        const ids = ['ensembleMatchVideoName', 'translatorMatchVideoName'];
+        ids.forEach((id) => {
+            const box = document.getElementById(id);
+            if (!box) return;
+            box.addEventListener('change', () => {
+                ids.forEach((otherId) => {
+                    const other = document.getElementById(otherId);
+                    if (other && other !== box) other.checked = box.checked;
+                });
+            });
+        });
     },
 
     /**

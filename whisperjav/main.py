@@ -915,6 +915,15 @@ def parse_arguments():
         help="Translation model override (default: the provider's own default model)"
     )
     translation_group.add_argument(
+        # GUI: the linked "Name subtitles after the video" checkboxes (Ensemble tab
+        # and AI Subtitle Translate tab). The translated SRT is saved as the video's
+        # own stem.srt and the video's other subtitle files move into raw_subs.
+        "--translate-match-video-name",
+        action="store_true",
+        help="Save the translated subtitle as the video file's own name (no language "
+             "suffix) and move the video's other subtitle files into raw_subs/"
+    )
+    translation_group.add_argument(
         "--translate-gpu-layers",
         type=int,
         default=-1,
@@ -2086,6 +2095,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                             debug=getattr(args, 'debug', False),
                             extra_context=build_translation_context(args),
                             endpoint=getattr(args, 'translate_endpoint', None),
+                            match_video_name=getattr(args, 'translate_match_video_name', False),
                             ollama_url=getattr(args, 'ollama_url', None),
                             auto_confirm=getattr(args, 'yes', False),
                             ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
@@ -2424,7 +2434,8 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
                                     stream=getattr(args, 'stream', False),
                                     debug=getattr(args, 'debug', False),
                                     extra_context=build_translation_context(args),
-                                    endpoint=getattr(args, 'translate_endpoint', None)
+                                    endpoint=getattr(args, 'translate_endpoint', None),
+                                    match_video_name=getattr(args, 'translate_match_video_name', False)
                                 )
 
                                 _oc = _outcome_by_task.get(task.task_id)
@@ -4148,7 +4159,8 @@ def main():
                             stream=getattr(args, 'stream', False),
                             debug=getattr(args, 'debug', False),
                             extra_context=extra_context,
-                            endpoint=getattr(args, 'translate_endpoint', None)
+                            endpoint=getattr(args, 'translate_endpoint', None),
+                            match_video_name=getattr(args, 'translate_match_video_name', False)
                         )
 
                         if translated_path:

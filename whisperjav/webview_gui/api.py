@@ -3907,6 +3907,12 @@ class WhisperJAVAPI:
             if config.get('translate_tone'):
                 args += ["--translate-tone", config['translate_tone']]
 
+            # Linked "Name subtitles after the video" checkbox (Ensemble tab; the
+            # AI Subtitle Translate tab's --match-video-name is appended by
+            # start_translation). Both drive the same translate-layer behavior.
+            if config.get('match_video_name', False):
+                args += ["--translate-match-video-name"]
+
             if config.get('translate_model'):
                 args += ["--translate-model", config['translate_model']]
 

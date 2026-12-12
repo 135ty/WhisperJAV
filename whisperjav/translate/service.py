@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .providers import PROVIDER_CONFIGS, SUPPORTED_TARGETS
-from .output_naming import strip_language_suffix
+from .output_naming import strip_language_suffix, generate_video_output_path, move_same_video_subtitles  # noqa: E501
 from .settings import load_settings, DEFAULT_SETTINGS
 from .instructions import get_instruction_content
 from .core import translate_subtitle, _normalize_api_base, _api_base_to_custom_server, cap_batch_size_for_context, compute_max_output_tokens
@@ -207,6 +207,7 @@ def translate_with_config(
     model: Optional[str] = None,
     source_lang: str = "japanese",
     output_path: Optional[str] = None,
+    match_video_name: bool = False,
     instruction_file: Optional[str] = None,
     scene_threshold: Optional[float] = None,
     max_batch_size: Optional[int] = None,
@@ -242,6 +243,11 @@ def translate_with_config(
         model: Model override (uses provider default if not specified)
         source_lang: Source language ('japanese', 'korean', 'chinese')
         output_path: Output file path (auto-generated if not specified)
+        match_video_name: Save the translation as <video name>.srt (no language
+            suffix) and move the video's other subtitle files (pass1/pass2/
+            merged and their .subtrans states) into a raw_subs subfolder, so a
+            player matches the subtitle instantly. Same as the translator-tab
+            --match-video-name; applies when output_path is not given.
         instruction_file: Custom instruction file path
         scene_threshold: Scene threshold in seconds
         max_batch_size: Maximum batch size for translation
@@ -350,6 +356,12 @@ def translate_with_config(
     # Generate output path if not specified
     if output_path:
         resolved_output_path = Path(output_path)
+    elif match_video_name:
+        # The video's own name (language/pass/whisperjav suffixes stripped) so a
+        # player auto-matches the subtitle; siblings move to raw_subs afterwards.
+        # Mirrors translate/cli.py --match-video-name via the shared output_naming
+        # helpers, so the GUI ensemble hook and the translator tab behave alike.
+        resolved_output_path = Path(generate_video_output_path(input_file))
     else:
         stem = input_file.stem
         # Remove existing language suffix if present.
@@ -496,6 +508,20 @@ def translate_with_config(
             logger.info(f"Translation complete: {result_path}")
             if progress_callback:
                 progress_callback(f"Translation complete: {Path(result_path).name}")
+            if match_video_name:
+                # The pass/merged subtitles this translation came from move into
+                # raw_subs next to the new <video name>.srt (cli.py parity).
+                _moved = move_same_video_subtitles(input_file)
+                if _moved:
+                    print(
+                        f"[SERVICE] Moved {len(_moved)} same-video subtitle file(s) "
+                        f"into raw_subs: {', '.join(_moved)}",
+                        file=sys.stderr,
+                    )
+                    if progress_callback:
+                        progress_callback(
+                            f"Moved {len(_moved)} subtitle file(s) into raw_subs"
+                        )
             return Path(result_path) if isinstance(result_path, str) else result_path
         else:
             raise TranslationError("Translation returned no result")

@@ -150,6 +150,87 @@ class TestMoveSameVideoSubtitles:
         assert not src.exists()
 
 
+class TestServiceMatchVideoName:
+    """The Ensemble tab's --translate hook (service.py translate_with_config).
+    All external work (instruction fetch, model listing, the translation itself)
+    is monkeypatched away; only the naming/moving behavior is under test."""
+
+    def _run(self, monkeypatch, tmp_path, *, match_video_name, provider="deepseek"):
+        import whisperjav.translate.service as service
+
+        # the ensemble hook receives the merged output of a run
+        src = tmp_path / "SONE-853.ja.merged.whisperjav.srt"
+        src.write_text("1\n", encoding="utf-8")
+        (tmp_path / "SONE-853.ja.pass1.srt").write_text("", encoding="utf-8")
+
+        written = {}
+
+        def fake_translate(input_path, output_path, **kwargs):
+            written["output"] = Path(output_path)
+            Path(output_path).write_text("translation", encoding="utf-8")
+            return str(output_path)
+
+        monkeypatch.setattr(service, "translate_subtitle", fake_translate)
+        monkeypatch.setattr(service, "_resolve_instruction_file", lambda *a, **k: None)
+        monkeypatch.setattr(service, "load_settings", lambda *a, **k: {})
+        monkeypatch.setattr(service, "_resolve_api_key", lambda *a, **k: "test-key")
+        monkeypatch.setattr(service, "_resolve_model", lambda *a, **k: "test-model")
+        import whisperjav.translate.providers as providers
+        monkeypatch.setattr(providers, "missing_model_line_once", lambda *a, **k: None)
+
+        result = service.translate_with_config(
+            input_path=str(src),
+            provider=provider,
+            target_lang="chinese",
+            api_key="test-key",
+            match_video_name=match_video_name,
+        )
+        return result, written["output"]
+
+    def test_flag_names_after_video_and_moves_family(self, monkeypatch, tmp_path):
+        result, out = self._run(monkeypatch, tmp_path, match_video_name=True)
+        assert out == tmp_path / "SONE-853.srt"
+        assert result == out
+        assert out.read_text(encoding="utf-8") == "translation"
+        # the pass/merged raw material stepped aside
+        raw = tmp_path / "raw_subs"
+        assert sorted(p.name for p in raw.glob("*.srt")) == [
+            "SONE-853.ja.merged.whisperjav.srt", "SONE-853.ja.pass1.srt"]
+
+    def test_default_keeps_language_suffix_and_files(self, monkeypatch, tmp_path):
+        result, out = self._run(monkeypatch, tmp_path, match_video_name=False)
+        # legacy naming: strip_language_suffix sees "whisperjav" at the end, not a
+        # language, so the merged tags stay in the name
+        assert out == tmp_path / "SONE-853.ja.merged.whisperjav.chinese.srt"
+        # nothing moved: the family stays where it was
+        assert (tmp_path / "SONE-853.ja.pass1.srt").exists()
+        assert not (tmp_path / "raw_subs").exists()
+
+    def test_explicit_output_path_wins(self, monkeypatch, tmp_path):
+        import whisperjav.translate.service as service
+
+        def fake_translate(input_path, output_path, **kwargs):
+            Path(output_path).write_text("t", encoding="utf-8")
+            return str(output_path)
+
+        monkeypatch.setattr(service, "translate_subtitle", fake_translate)
+        monkeypatch.setattr(service, "_resolve_instruction_file", lambda *a, **k: None)
+        monkeypatch.setattr(service, "load_settings", lambda *a, **k: {})
+        monkeypatch.setattr(service, "_resolve_api_key", lambda *a, **k: "k")
+        monkeypatch.setattr(service, "_resolve_model", lambda *a, **k: "m")
+        import whisperjav.translate.providers as providers
+        monkeypatch.setattr(providers, "missing_model_line_once", lambda *a, **k: None)
+
+        src = tmp_path / "SONE-853.ja.merged.whisperjav.srt"
+        src.write_text("1", encoding="utf-8")
+        out = service.translate_with_config(
+            input_path=str(src), provider="deepseek", target_lang="chinese",
+            api_key="k", match_video_name=True,
+            output_path=str(tmp_path / "explicit.srt"))
+        assert out == tmp_path / "explicit.srt"
+        assert (tmp_path / "explicit.srt").read_text(encoding="utf-8") == "t"
+
+
 class TestCallChain:
     """Source-level verification (cli.py cannot be imported: its dependency
     check exits when the translate extra is absent)."""
@@ -170,3 +251,28 @@ class TestCallChain:
         assert 'id="translatorMatchVideoName"' in html
         app = Path("whisperjav/webview_gui/assets/app.js").read_text(encoding="utf-8")
         assert "translatorMatchVideoName" in app and "match_video_name" in app
+
+    def test_main_registers_translate_flag_and_passes_it(self):
+        main = Path("whisperjav/main.py").read_text(encoding="utf-8")
+        assert '"--translate-match-video-name"' in main
+        # every translate_with_config call site forwards the flag
+        assert main.count("match_video_name=getattr(args, 'translate_match_video_name'") == 3
+
+    def test_service_implements_flag(self):
+        service = Path("whisperjav/translate/service.py").read_text(encoding="utf-8")
+        assert "match_video_name: bool = False" in service
+        assert "generate_video_output_path" in service
+        assert "move_same_video_subtitles" in service
+
+    def test_ensemble_gui_chain_and_linked_checkboxes(self):
+        # Ensemble tab checkbox -> collectConfig match_video_name -> api flag
+        html = Path("whisperjav/webview_gui/assets/index.html").read_text(encoding="utf-8")
+        assert 'id="ensembleMatchVideoName"' in html
+        app = Path("whisperjav/webview_gui/assets/app.js").read_text(encoding="utf-8")
+        assert "bindMatchVideoNameLink" in app
+        # the link syncs both ids...
+        assert "ensembleMatchVideoName" in app and "translatorMatchVideoName" in app
+        # ...and the ensemble config carries the setting
+        assert "config.match_video_name" in app
+        api = Path("whisperjav/webview_gui/api.py").read_text(encoding="utf-8")
+        assert '"--translate-match-video-name"' in api
