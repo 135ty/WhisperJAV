@@ -40,6 +40,16 @@ class TestVideoStem:
     def test_no_language_to_strip(self):
         assert video_stem("SONE-853") == "SONE-853"
 
+    def test_short_language_code_chinese_audio(self):
+        # Chinese-audio run: the transcription side writes the ASR config's short
+        # code (ensemble/utils.py resolve_language_code), e.g. zh
+        assert video_stem("SONE-853.zh.merged.whisperjav") == "SONE-853"
+        assert video_stem("SONE-853.zh.pass1") == "SONE-853"
+        assert video_stem("SONE-853.zh") == "SONE-853"
+
+    def test_three_letter_code(self):
+        assert video_stem("SONE-853.kor.pass2") == "SONE-853"
+
 
 class TestGenerateVideoOutputPath:
     def test_beside_input(self, tmp_path):
@@ -65,6 +75,17 @@ class TestSameVideoSubtitleFiles:
 
         found = same_video_subtitle_files(tmp_path, tmp_path / "SONE-853.ja.merged.whisperjav.srt")
         assert [p.name for p in found] == sorted(files)
+
+    def test_chinese_audio_short_code_family(self, tmp_path):
+        # a zh (Chinese-audio) run: same behavior as ja
+        files = ["SONE-853.zh.pass1.srt", "SONE-853.zh.pass2.srt",
+                 "SONE-853.zh.merged.whisperjav.srt"]
+        for name in files:
+            (tmp_path / name).write_text("", encoding="utf-8")
+        found = same_video_subtitle_files(tmp_path, tmp_path / "SONE-853.zh.merged.whisperjav.srt")
+        assert [p.name for p in found] == sorted(files)
+        assert generate_video_output_path(tmp_path / "SONE-853.zh.merged.whisperjav.srt") \
+            == str(tmp_path / "SONE-853.srt")
 
     def test_target_language_sibling_included(self, tmp_path):
         # an earlier run's SONE-853.chinese.srt also steps aside (strict口径: language-suffixed)

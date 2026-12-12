@@ -55,14 +55,20 @@ def generate_output_path(input_path: Union[str, Path], target_lang: str) -> str:
 # a single-pass final `<name>.<lang>.whisperjav.srt`.
 VIDEO_NAME_SUFFIXES = (".merged.whisperjav", ".whisperjav")
 _PASS_TAG_RE = re.compile(r"pass\d+$", re.IGNORECASE)
+# The transcription side tags pass/merged files with an ISO-style short code
+# (ensemble/utils.py resolve_language_code: the ASR config's `language` value —
+# zh for Chinese audio, ja for Japanese...), not the full name. `v2`-style title
+# fragments carry a digit and never match, so a 2-3 ASCII-letter part after the
+# video's stem is read as a language.
+_SHORT_LANG_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 
 
 def video_stem(stem: str) -> str:
     """The video file's stem that a WhisperJAV subtitle `stem` was built from.
 
-    `SONE-853.ja.merged.whisperjav` -> `SONE-853`; `SONE-853.ja.pass2` -> `SONE-853`;
-    `SONE-853.ja` -> `SONE-853`; `SONE-853.v2.ja.pass1` -> `SONE-853.v2`
-    (a `v2` in the video's own name is not a language, so it stays).
+    `SONE-853.ja.merged.whisperjav` -> `SONE-853`; `SONE-853.zh.pass2` -> `SONE-853`
+    (Chinese-audio run); `SONE-853.ja` -> `SONE-853`; `SONE-853.v2.ja.pass1` ->
+    `SONE-853.v2` (a `v2` in the video's own name is not a language, so it stays).
     """
     for suffix in VIDEO_NAME_SUFFIXES:
         if stem.lower().endswith(suffix):
@@ -71,7 +77,13 @@ def video_stem(stem: str) -> str:
     parts = stem.split(".")
     if len(parts) > 1 and _PASS_TAG_RE.fullmatch(parts[-1]):
         stem = ".".join(parts[:-1])
-    return strip_language_suffix(stem)
+        parts = stem.split(".")
+    # a full language name (japanese, chinese...) first, then a short code (zh, en)
+    if len(parts) > 1 and parts[-1].lower() in language_suffixes():
+        stem = ".".join(parts[:-1])
+    elif len(parts) > 1 and _SHORT_LANG_CODE_RE.fullmatch(parts[-1].lower()):
+        stem = ".".join(parts[:-1])
+    return stem
 
 
 def generate_video_output_path(input_path: Union[str, Path]) -> str:
@@ -90,9 +102,11 @@ def same_video_subtitle_files(folder: Union[str, Path], input_path: Union[str, P
     The input file itself is in the list when it is still beside them."""
     input_path = Path(input_path)
     stem = re.escape(video_stem(input_path.stem))
+    # the token after the video's stem: a full language name, or a short code the
+    # transcription side wrote (zh/kor/chi — ensemble/utils.py resolve_language_code)
     langs = "|".join(sorted(language_suffixes(), key=len, reverse=True))
     pattern = re.compile(
-        rf"^{stem}\.({langs})(?:\.pass\d+|\.merged\.whisperjav|\.whisperjav)?\.srt$",
+        rf"^{stem}\.({langs}|[a-z]{{2,3}})(?:\.pass\d+|\.merged\.whisperjav|\.whisperjav)?\.srt$",
         re.IGNORECASE,
     )
     folder = Path(folder)
