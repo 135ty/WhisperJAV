@@ -189,6 +189,16 @@
                             class="tab-button"
                             role="tab"
                             aria-selected="false"
+                            aria-controls="tab2-panel"
+                            id="tab2-button"
+                            data-tab="tab2"
+                        >
+                            Transcription Adv. Options
+                        </button>
+                        <button
+                            class="tab-button"
+                            role="tab"
+                            aria-selected="false"
                             aria-controls="tab3-panel"
                             id="tab3-button"
                             data-tab="tab3"
@@ -293,6 +303,15 @@
                                 </div>
                             </div>
 
+                        </div>
+
+                        <!-- Tab 2: Transcription Adv. Options -->
+                        <div
+                            class="tab-panel"
+                            id="tab2-panel"
+                            role="tabpanel"
+                            aria-labelledby="tab2-button"
+                        >
                             <!-- Row 1: Async processing + Debug logging + Output format (model override removed) -->
                             <div class="form-row" id="adv-row-1">
                                 <div class="form-group">
