@@ -160,3 +160,4 @@ WhisperJAV.bat
 
 bench/media/
 out/
+whisperjav/config/asr_config.json
