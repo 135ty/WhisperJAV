@@ -1019,6 +1019,35 @@ class WhisperJAVAPI:
     # File Dialogs
     # ========================================================================
 
+    # ui_preferences key under which the last dialog folder is persisted
+    # (asr_config.json; GUI-only pref, not a pipeline parameter source).
+    _LAST_DIALOG_DIR_KEY = 'last_dialog_dir'
+
+    def _get_last_dialog_dir(self) -> Optional[str]:
+        """Return the folder the last successful file/folder dialog ended in,
+        or None if never recorded / no longer exists."""
+        try:
+            from whisperjav.config.manager import ConfigManager
+            d = ConfigManager().get_ui_preferences().get(self._LAST_DIALOG_DIR_KEY)
+            if d and os.path.isdir(d):
+                return d
+        except Exception:
+            pass
+        return None
+
+    def _remember_dialog_dir(self, path: str) -> None:
+        """Persist the folder containing `path` (a file or a directory) so the
+        next dialog opens there. Best-effort; failures never block selection."""
+        try:
+            d = path if path and os.path.isdir(path) else os.path.dirname(path or '')
+            if d and os.path.isdir(d):
+                from whisperjav.config.manager import ConfigManager
+                mgr = ConfigManager()
+                mgr.update_ui_preference(self._LAST_DIALOG_DIR_KEY, d)
+                mgr.save_config()
+        except Exception:
+            pass
+
     def select_files(self) -> Dict[str, Any]:
         """
         Open native file dialog to select multiple video files.
@@ -1053,10 +1082,12 @@ class WhisperJAVAPI:
         result = window.create_file_dialog(
             FileDialog.OPEN,
             allow_multiple=True,
+            save_filename=self._get_last_dialog_dir(),
             file_types=file_types
         )
 
         if result and len(result) > 0:
+            self._remember_dialog_dir(result[0])
             return {
                 "success": True,
                 "paths": result
@@ -1089,10 +1120,12 @@ class WhisperJAVAPI:
         window = windows[0]
 
         result = window.create_file_dialog(
-            FileDialog.FOLDER
+            FileDialog.FOLDER,
+            save_filename=self._get_last_dialog_dir()
         )
 
         if result and len(result) > 0:
+            self._remember_dialog_dir(result[0])
             return {
                 "success": True,
                 "path": result[0]
@@ -1134,10 +1167,12 @@ class WhisperJAVAPI:
         result = window.create_file_dialog(
             FileDialog.OPEN,
             allow_multiple=False,
+            save_filename=self._get_last_dialog_dir(),
             file_types=file_types
         )
 
         if result and len(result) > 0:
+            self._remember_dialog_dir(result[0])
             return {"success": True, "path": result[0]}
         return {"success": False, "message": "No file selected"}
 
@@ -4763,10 +4798,12 @@ class WhisperJAVAPI:
         result = window.create_file_dialog(
             FileDialog.OPEN,
             allow_multiple=True,
+            save_filename=self._get_last_dialog_dir(),
             file_types=file_types
         )
 
         if result and len(result) > 0:
+            self._remember_dialog_dir(result[0])
             return {"success": True, "paths": list(result)}
         return {"success": False, "message": "No files selected"}
 
@@ -4782,9 +4819,13 @@ class WhisperJAVAPI:
             return {"success": False, "message": "No active window"}
 
         window = windows[0]
-        result = window.create_file_dialog(FileDialog.FOLDER)
+        result = window.create_file_dialog(
+            FileDialog.FOLDER,
+            save_filename=self._get_last_dialog_dir()
+        )
 
         if result and len(result) > 0:
+            self._remember_dialog_dir(result[0])
             folder = Path(result[0])
             srt_files = sorted(str(f) for f in folder.glob("*.srt"))
             if srt_files:

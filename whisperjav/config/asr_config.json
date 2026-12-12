@@ -18,6 +18,7 @@
     "byop": {
       "xxl_extra_args": "--verbose True --standard_asia --compute_type int8_float16 --beep_off",
       "xxl_exe_path": "D:\\Portable\\Faster-Whisper-XXL\\faster-whisper-xxl.exe"
-    }
+    },
+    "last_dialog_dir": "H:\\Users\\Administrator\\Videos\\Storages\\Room 2"
   }
 }

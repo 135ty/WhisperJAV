@@ -2972,6 +2972,53 @@ const EnsembleManager = {
         }
     },
 
+    // The model values the pipeline a pass runs offers, as a plain list.
+    allowedModelsFor(pipeline) {
+        if (this.isCrispasrPipeline(pipeline)) {
+            return this.crispasrModels[pipeline].map(m => m.value);
+        }
+        switch (pipeline) {
+            case 'transformers': return this.transformersModels.map(m => m.value);
+            case 'anime-whisper': return this.animeWhisperModels.map(m => m.value);
+            case 'cohere': return this.cohereModels.map(m => m.value);
+            case 'qwen': return this.qwenModels.map(m => m.value);
+            case 'xxl': return this.xxlModels.map(m => m.value);
+            default: {
+                const allowed = this.pipelineModelCompatibility[pipeline];
+                const list = allowed
+                    ? this.legacyModels.filter(m => allowed.includes(m.value))
+                    : this.legacyModels;
+                return list.map(m => m.value);
+            }
+        }
+    },
+
+    // 1.10.2 hotfix (owner, 2026-11-28): a pass's model and its pipeline can fall out of
+    // step -- the saved settings pair pass2_pipeline="cohere-crispasr" +
+    // pass2_model="large-v3" proved it -- and the run then died in the backend's
+    // validator (crispasr/manifest.py) with an English error before anything ran.
+    // Repair here instead: a still-valid model is kept; otherwise the pass's model
+    // list is rebuilt the way swapModelOptions builds it, which selects the
+    // pipeline's default, and the console says what happened.
+    repairPassModel(passKey) {
+        const passState = this.state[passKey];
+        if (!passState || !passState.pipeline) return;
+        const allowed = this.allowedModelsFor(passState.pipeline);
+        if (allowed.includes(passState.model)) return;
+        const oldModel = passState.model;
+        const type = passState.isXxl ? 'xxl'
+            : passState.isTransformers ? 'transformers'
+            : passState.isAnimeWhisper ? 'anime-whisper'
+            : passState.isCohere ? 'cohere'
+            : (this.isCrispasrPipeline(passState.pipeline) ? passState.pipeline
+                : (passState.isQwen ? 'qwen' : 'legacy'));
+        this.swapModelOptions(passKey, type);
+        ConsoleManager.log(
+            `Pass ${passKey === 'pass1' ? '1' : '2'}: the model "${oldModel}" is not a model of ` +
+            `${passState.pipeline}, so "${passState.model}" is used instead.`,
+            'warn');
+    },
+
     // Update row greying based on pipeline type
     // - XXL (BYOP): Disable every control but the Model column (external tool, no WhisperJAV
     //   config applies; the model it runs is chosen here since 1.10.0, #449)
@@ -7004,6 +7051,11 @@ const EnsembleManager = {
         // - If customized: send full params (backend uses as-is)
         // - If not customized: send pipeline+sensitivity (backend resolves defaults)
 
+        // 1.10.2 hotfix (owner, 2026-11-28): repair a model/pipeline mismatch before
+        // anything is sent, so the run never reaches the backend's English validator.
+        this.repairPassModel('pass1');
+        if (this.state.pass2.enabled) this.repairPassModel('pass2');
+
         // Helpers for pipeline-specific null handling:
         // - Sensitivity: null only for Transformers (Qwen now uses sensitivity presets)
         // - Segmenter: null for Transformers only (Qwen uses segmenter as post-ASR VAD filter)
@@ -9631,6 +9683,17 @@ const SettingsPersistence = {
         if (ens) {
             out.pass1Preset = ens.pass1?.presetName || '';
             out.pass2Preset = ens.pass2?.presetName || '';
+            // 1.10.2 hotfix (owner, 2026-11-28): the model a pass runs comes from the state
+            // (what swapModelOptions maintains), never from the raw select -- a select left
+            // behind by an older list can hold a model the saved pipeline cannot run, and
+            // writing that pair to disk is how the mismatch got persisted in the first place.
+            // Repair first, then persist the repaired value.
+            if (typeof EnsembleManager !== 'undefined') {
+                EnsembleManager.repairPassModel('pass1');
+                EnsembleManager.repairPassModel('pass2');
+            }
+            out.pass1Model = ens.pass1?.model || out.pass1Model;
+            out.pass2Model = ens.pass2?.model || out.pass2Model;
         }
         return out;
     },
