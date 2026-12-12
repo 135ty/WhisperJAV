@@ -7177,8 +7177,11 @@ const EnsembleManager = {
             // The linked "Name subtitles after the video" checkbox (Ensemble tab).
             // Both it and the translator tab's copy are kept equal by
             // bindMatchVideoNameLink(), so reading either gives the same answer.
+            // A non-SRT output format disables the Ensemble copy (VTT conversion
+            // runs after the move), so the format is checked here as well.
             config.match_video_name =
-                document.getElementById('ensembleMatchVideoName')?.checked || false;
+                (document.getElementById('ensembleMatchVideoName')?.checked
+                && document.getElementById('outputFormat')?.value === 'srt') || false;
         }
 
         return config;
@@ -9156,16 +9159,35 @@ const TranslateIntegrationManager = {
      */
     bindMatchVideoNameLink() {
         const ids = ['ensembleMatchVideoName', 'translatorMatchVideoName'];
+        const setBoth = (checked) => {
+            ids.forEach((id) => {
+                const box = document.getElementById(id);
+                if (box) box.checked = checked;
+            });
+        };
         ids.forEach((id) => {
             const box = document.getElementById(id);
             if (!box) return;
-            box.addEventListener('change', () => {
-                ids.forEach((otherId) => {
-                    const other = document.getElementById(otherId);
-                    if (other && other !== box) other.checked = box.checked;
-                });
-            });
+            box.addEventListener('change', () => setBoth(box.checked));
         });
+
+        // Ensemble + VTT is incompatible with naming after the video: the
+        // pipeline's VTT conversion runs AFTER translation and would look for
+        // the merged SRT that this option already moved into raw_subs. So a
+        // non-SRT output format force-unchecks and disables the Ensemble copy
+        // (the linked translator tab's copy is unticked too); SRT restores it.
+        const format = document.getElementById('outputFormat');
+        if (format) {
+            const applyFormatGate = () => {
+                const ensembleBox = document.getElementById('ensembleMatchVideoName');
+                if (!ensembleBox) return;
+                const srt = format.value === 'srt';
+                ensembleBox.disabled = !srt;
+                if (!srt && ensembleBox.checked) setBoth(false);
+            };
+            format.addEventListener('change', applyFormatGate);
+            applyFormatGate();  // an already-saved non-SRT choice gates at load too
+        }
     },
 
     /**

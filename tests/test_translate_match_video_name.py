@@ -276,3 +276,15 @@ class TestCallChain:
         assert "config.match_video_name" in app
         api = Path("whisperjav/webview_gui/api.py").read_text(encoding="utf-8")
         assert '"--translate-match-video-name"' in api
+
+    def test_ensemble_vtt_gates_the_checkbox(self):
+        # a non-SRT output format force-unchecks and disables the Ensemble copy,
+        # and the flag is not sent (the VTT conversion runs after the raw_subs move)
+        app = Path("whisperjav/webview_gui/assets/app.js").read_text(encoding="utf-8")
+        assert "applyFormatGate" in app
+        assert "ensembleBox.disabled = !srt" in app
+        assert "'srt')" in app and "outputFormat" in app
+        api = Path("whisperjav/webview_gui/api.py").read_text(encoding="utf-8")
+        assert re.search(
+            r"match_video_name['\"],\s*False\)\s*and\s*output_format == 'srt'", api) or \
+            "and output_format == 'srt'" in api
