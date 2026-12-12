@@ -95,6 +95,8 @@ window.WJ_I18N_ZH = {
   "Treat 'suspect' files as failures": "将“suspect”（可疑）文件视为失败",
   "Balanced runs keep a per-scene record of the ASR model (timing, decoder retries, confidence, memory) in raw_subs next to the outputs, for diagnosing runs that stop producing subtitles. Untick to skip it (same as --no-asr-telemetry).": "Balanced 运行会在输出旁的 raw_subs 中按场景记录 ASR 模型的情况（耗时、解码重试、置信度、内存），用于诊断中途不再产出字幕的运行。取消勾选则不记录（同 --no-asr-telemetry）。",
   "Keep per-scene ASR telemetry (raw_subs)": "保留按场景的 ASR 遥测（raw_subs）",
+  "Save the translation as <video name>.srt (the video file's own stem, subtitle suffix kept) and move the video's other subtitle files beside it — pass1/pass2/merged subtitles and their .subtrans states — into a raw_subs folder, so a player matches the subtitles at once.": "将翻译结果保存为 <影片名>.srt（影片文件自身的名称，保留字幕后缀），并把旁边同一影片的其他字幕文件——pass1/pass2/merged 字幕及其 .subtrans 续译状态——移入 raw_subs 文件夹，播放器即可立刻匹配字幕。",
+  "Name subtitles after the video (others to raw_subs)": "以影片名命名字幕（其余移入 raw_subs）",
   "Balanced and Fidelity unload the ASR model and load a fresh instance after this many minutes of scene audio, at a scene boundary (containment for runs that stop producing subtitles late in a long file). 0 = never. Same as --model-refresh-audio-minutes.": "Balanced 和 Fidelity 在处理了这么多分钟的场景音频后，在场景边界卸载 ASR 模型并重新加载（防止长文件后段不再产出字幕）。0 = 从不。同 --model-refresh-audio-minutes。",
   "Reload the ASR model every (minutes of audio):": "每隔多少分钟音频重新加载 ASR 模型：",
   "Pipeline": "处理管线",

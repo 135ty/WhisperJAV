@@ -5009,6 +5009,11 @@ class WhisperJAVAPI:
             if _out_dir and _out_dir.lower().strip() != 'source':
                 args.extend(["-o", _out_dir])
 
+            # owner W630: name the translation after the video and move the video's
+            # other subtitle files into raw_subs (AI SRT Translate tab checkbox).
+            if options.get('match_video_name'):
+                args.append("--match-video-name")
+
             # Streaming — default True: prevents read timeout on slow MPS/CPU inference.
             # Non-streaming blocks the HTTP connection until the last token arrives; on
             # slow local backends this exceeds the timeout every batch. Streaming delivers

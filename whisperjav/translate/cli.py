@@ -70,8 +70,9 @@ import tempfile
 
 
 # Naming lives in output_naming.py so cli.py and service.py cannot drift apart again,
-# and so it can be tested without running this module's argument parser.
-from .output_naming import generate_output_path  # noqa: E402,F401
+# and so it can be tested without running this module's argument parser (which exits
+# when the translate extra's dependencies are absent).
+from .output_naming import generate_output_path, generate_video_output_path, move_same_video_subtitles  # noqa: E402,F401
 
 
 def build_provider_options(args, settings_model_params: dict, effective_tone: str,
@@ -252,6 +253,14 @@ def main():
         choices=list(SUPPORTED_SOURCES),
         default='japanese',
         help="Source language (default: japanese)"
+    )
+    translation_group.add_argument(
+        '--match-video-name',
+        action='store_true',
+        help="Write the translation as `<video name>.srt` (the video file's own stem, "
+             "subtitle suffix kept) and move the video's other subtitle files beside "
+             "it (pass/merged/language-tagged, plus their .subtrans states) into a "
+             "raw_subs/ folder, so a player matches the subtitles at once"
     )
     translation_group.add_argument(
         '--tone',
@@ -712,11 +721,18 @@ def main():
                 if not out_arg.exists():
                     out_arg.mkdir(parents=True, exist_ok=True)
                 # Output filename is same as generated one but in the specified dir
-                default_name = Path(generate_output_path(str(input_path), target_lang)).name
+                if args.match_video_name:
+                    # owner W630: the video's own name, not stem + language
+                    default_name = Path(generate_video_output_path(str(input_path))).name
+                else:
+                    default_name = Path(generate_output_path(str(input_path), target_lang)).name
                 output_path = out_arg / default_name
             else:
                 # Single file mode with explicit file path
                 output_path = out_arg
+        elif args.match_video_name:
+            # owner W630: beside the input, named after the video
+            output_path = Path(generate_video_output_path(str(input_path)))
         else:
             # Auto-generate
             output_path = Path(generate_output_path(str(input_path), target_lang))
@@ -768,6 +784,14 @@ def main():
                 )
 
             if result_path:
+                # owner W630: with --match-video-name the save is not the whole job —
+                # the video's other subtitle files step aside into raw_subs/ so only
+                # the video-named translation remains beside the video.
+                if args.match_video_name:
+                    _moved = move_same_video_subtitles(Path(input_path))
+                    if _moved and not args.no_progress:
+                        print(f"[TRANSLATE] Moved {len(_moved)} same-video subtitle file(s) "
+                              f"into raw_subs: {', '.join(_moved)}", file=sys.stderr)
                 # Print output path to stdout (for capture by calling process)
                 print(str(result_path))
                 if not args.no_progress:

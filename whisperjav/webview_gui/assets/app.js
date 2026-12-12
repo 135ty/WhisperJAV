@@ -8943,6 +8943,9 @@ const TranslatorManager = {
             max_retries: parseInt(document.getElementById('translatorMaxRetries')?.value) || 3,
             endpoint: document.getElementById('translatorCustomEndpoint')?.value || null,
             api_key: document.getElementById('translatorApiKey')?.value || null,
+            // owner W630: save the translation as <video name>.srt and move the
+            // video's other subtitle files into raw_subs (translator tab checkbox)
+            match_video_name: document.getElementById('translatorMatchVideoName')?.checked || false,
             // Debug checkbox lives in Transcription Adv. Options but is global
             debug: document.getElementById('debugLogging')?.checked || false
         };
