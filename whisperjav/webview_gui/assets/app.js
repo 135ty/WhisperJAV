@@ -997,13 +997,17 @@ const FileListManager = {
 // ============================================================
 const FormManager = {
     init() {
-        // Model override toggle
-        const modelOverrideCheckbox = document.getElementById('modelOverrideEnabled');
-        const modelSelect = document.getElementById('modelSelection');
-
-        modelOverrideCheckbox.addEventListener('change', () => {
-            modelSelect.disabled = !modelOverrideCheckbox.checked;
-        });
+        // Two-way sync between the Transcription tab's #source-language and the
+        // Ensemble tab's #ensemble-source-language combobox: whichever changes
+        // sets the other silently (assigning .value fires no change event, so
+        // there is no cascade).
+        const srcLang = document.getElementById('source-language');
+        const ensLang = document.getElementById('ensemble-source-language');
+        if (srcLang && ensLang) {
+            ensLang.value = srcLang.value;
+            srcLang.addEventListener('change', () => { ensLang.value = srcLang.value; });
+            ensLang.addEventListener('change', () => { srcLang.value = ensLang.value; });
+        }
 
         // Validate on form changes
         document.querySelectorAll('input, select').forEach(input => {
@@ -1091,17 +1095,11 @@ const FormManager = {
         }
 
         // Legacy mode handling (all other modes)
-        const modelOverrideEnabled = document.getElementById('modelOverrideEnabled').checked;
         const asyncProcessingEnabled = document.getElementById('asyncProcessing').checked;
 
         return {
             ...baseOptions,
             sensitivity: document.getElementById('sensitivity').value,
-
-            // Model override (conditional)
-            model_override: modelOverrideEnabled
-                ? document.getElementById('modelSelection').value
-                : '',
 
             // Async processing (conditional)
             async_processing: asyncProcessingEnabled,
@@ -2649,6 +2647,7 @@ const EnsembleManager = {
                 passState.customized = false;
                 passState.params = null;
                 passState.presetName = null;
+                passState.comboName = null;
                 passState.isTransformers = isTransformers;
                 passState.isQwen = isQwen;
                 passState.isAnimeWhisper = isAnimeWhisper;
@@ -2675,6 +2674,7 @@ const EnsembleManager = {
             passState.pipeline = newValue;
             passState.wordTimestamps = null;  // the new pipeline's own default (1.10.1)
             passState.presetName = null;
+            passState.comboName = null;
             passState.isTransformers = isTransformers;
             passState.isQwen = isQwen;
             passState.isAnimeWhisper = isAnimeWhisper;
@@ -3176,6 +3176,7 @@ const EnsembleManager = {
         passState.customized = false;
         passState.params = null;
         passState.presetName = null;
+        passState.comboName = null;
         this.updateBadges();
         return true;
     },
@@ -3190,6 +3191,7 @@ const EnsembleManager = {
                 passState.customized = false;
                 passState.params = null;
                 passState.presetName = null;
+                passState.comboName = null;
                 this.updateBadges();
             } else {
                 // Revert selection
@@ -3402,11 +3404,14 @@ const EnsembleManager = {
             const passState = this.state[passKey];
             if (!badge) return;
             // 1.10.0 (item 6): a preset's name is the user's own text, never translated.
-            badge.toggleAttribute('data-i18n-skip', !!passState.presetName);
+            // A combo's name is the user's own text too and wins over a preset name —
+            // loading a combo clears presetName anyway, this is belt and braces.
+            const badgeName = passState.comboName || passState.presetName;
+            badge.toggleAttribute('data-i18n-skip', !!badgeName);
 
-            if (passState.presetName) {
-                // Preset loaded — show truncated name
-                const name = passState.presetName;
+            if (badgeName) {
+                // Preset or combo loaded — show truncated name
+                const name = badgeName;
                 badge.textContent = name.length > 15 ? name.slice(0, 15) + '\u2026' : name;
                 badge.className = 'pass-badge preset';
                 badge.title = name;
@@ -3421,7 +3426,7 @@ const EnsembleManager = {
             }
 
             if (btn) {
-                btn.textContent = (passState.presetName || passState.customized)
+                btn.textContent = (badgeName || passState.customized)
                     ? 'Edit Parameters' : 'Customize Parameters';
             }
         };
@@ -6499,6 +6504,7 @@ const EnsembleManager = {
         passState.params = null;
         passState.customized = false;
         passState.presetName = null;
+        passState.comboName = null;
 
         // A CrispASR pass's Timing tab (1.10.1): back to the pipeline's own word timestamps.
         if (passState.isCrispasr) {
@@ -6573,6 +6579,7 @@ const EnsembleManager = {
         this.state[passKey].params = null;
         this.state[passKey].customized = false;
         this.state[passKey].presetName = null;
+        this.state[passKey].comboName = null;
 
         const passLabel = passKey === 'pass1' ? 'Pass 1' : 'Pass 2';
         ConsoleManager.log(`Reset ${passLabel} Transformers parameters to defaults`, 'info');
@@ -6659,6 +6666,7 @@ const EnsembleManager = {
         this.state[passKey].params = null;
         this.state[passKey].customized = false;
         this.state[passKey].presetName = null;
+        this.state[passKey].comboName = null;
         this.updateCrispasrStatus(passKey);
 
         const passLabel = passKey === 'pass1' ? 'Pass 1' : 'Pass 2';
@@ -6829,6 +6837,7 @@ const EnsembleManager = {
                 // Associate preset name with pass state
                 if (passKey && this.state[passKey]) {
                     this.state[passKey].presetName = name.trim();
+                    this.state[passKey].comboName = null;   // a preset replaces any loaded combo
                     this.updateBadges();
                 }
             } else {
@@ -6898,6 +6907,7 @@ const EnsembleManager = {
             passState.customized = true;
             passState.params = preset.params || null;
             passState.presetName = name;
+            passState.comboName = null;   // a preset replaces any loaded combo
             // 1.10.1: the CrispASR mark and the Timing tab follow the preset's pipeline. A CrispASR preset brings its
             // Timing value (owner W418 3); any other preset, or one saved without the value, starts on the
             // pipeline's own word timestamps.
@@ -7443,11 +7453,19 @@ const KeyboardShortcuts = {
                 FileListManager.addFiles();
             }
 
-            // Ctrl+R: Start processing
+            // Ctrl+R: Start processing (same dispatch as the Start button:
+            // AI SRT Translate tab -> translation, Ensemble tab -> ensemble,
+            // anything else (Transcription Mode) -> single-pass process)
             if (e.ctrlKey && e.key === 'r') {
                 e.preventDefault();
                 if (!AppState.isRunning && AppState.selectedFiles.length > 0) {
-                    ProcessManager.start();
+                    if (AppState.activeTab === 'tab4') {
+                        TranslatorManager.startTranslation();
+                    } else if (AppState.activeTab === 'tab3') {
+                        EnsembleManager.startProcessing();
+                    } else {
+                        ProcessManager.start();
+                    }
                 }
             }
 
@@ -9607,7 +9625,10 @@ const TranslationSettingsModal = {
 // GUI Settings Persistence
 // ============================================================
 const SettingsPersistence = {
-    // v1.9.0 (#96/#298): OPT-IN persistence for Tab 1 form fields.
+    // v1.9.0 (#96/#298): OPT-IN persistence for form fields.
+    // v1.10.3 (round 2): the Transcription Mode tab (with #mode/#sensitivity)
+    // is back, so its two fields persist again; the advanced-options fields
+    // live in the Transcription tab now, ids unchanged.
     FIELDS: {
         'mode':             { key: 'mode',           prop: 'value' },
         'sensitivity':      { key: 'sensitivity',    prop: 'value' },
@@ -9842,6 +9863,289 @@ const SettingsPersistence = {
 };
 
 // ============================================================
+// Combo Manager — save / load / delete whole pass1+pass2 setups
+// ============================================================
+// A combo captures the Ensemble tab's two passes (plus merge strategy and
+// serial mode) as one named snapshot.  Unlike presets (one pass, pipeline-
+// typed), a combo is stored verbatim by the backend and applied back verbatim.
+const ComboManager = {
+    init() {
+        const selector = document.getElementById('comboSelector');
+        if (!selector) return;
+        selector.addEventListener('change', () => this.onSelectorChange());
+        document.getElementById('comboSaveBtn')?.addEventListener('click', () => this.saveCurrent());
+        document.getElementById('comboDeleteBtn')?.addEventListener('click', () => this.deleteSelected());
+        this.refreshList();
+    },
+
+    /** Rebuild the selector from the saved combo files, keeping the current
+     *  selection when the combo still exists. */
+    async refreshList(keepValue = true) {
+        const selector = document.getElementById('comboSelector');
+        if (!selector || !window.pywebview || !pywebview.api) return;
+        const previous = keepValue ? selector.value : '';
+
+        try {
+            const result = await pywebview.api.list_combos();
+            // Clear existing options (keep the placeholder)
+            while (selector.options.length > 1) selector.remove(1);
+            if (result.success && result.combos) {
+                for (const c of result.combos) {
+                    const opt = document.createElement('option');
+                    opt.value = c.name;
+                    opt.textContent = c.name;
+                    selector.appendChild(opt);
+                }
+            }
+        } catch (e) {
+            console.warn('Failed to load combo list:', e);
+            return;
+        }
+
+        if (previous && selector.querySelector(`option[value="${CSS.escape(previous)}"]`)) {
+            selector.value = previous;
+        } else {
+            selector.value = '';
+        }
+    },
+
+    /** Save the current two-pass setup under a name chosen by the user. */
+    async saveCurrent() {
+        if (!window.pywebview || !pywebview.api) return;
+
+        const name = prompt(I18n.t('Combo name:'));
+        if (!name || !name.trim()) return;
+        const trimmed = name.trim();
+
+        // Full Configuration Snapshot, stripped to the two-pass core: the file
+        // inputs, the output dir and the translation settings are run-specific
+        // and are not part of a combo.
+        const config = EnsembleManager.collectConfig();
+        const data = {
+            pass1: config.pass1,
+            pass2: config.pass2,
+            merge_strategy: config.merge_strategy,
+            serial_mode: config.serial_mode,
+            // Round 2: the source audio language travels with the combo and is
+            // restored into both language comboboxes on load.
+            source_language: document.getElementById('source-language')?.value || 'japanese',
+        };
+
+        try {
+            const result = await pywebview.api.save_combo(trimmed, data);
+            if (result.success) {
+                ConsoleManager.log(`Combo saved: ${trimmed}`, 'success');
+                await this.refreshList(false);
+                document.getElementById('comboSelector').value = trimmed;
+                // Mark both passes with the combo (badges show it)
+                EnsembleManager.state.pass1.comboName = trimmed;
+                EnsembleManager.state.pass2.comboName = trimmed;
+                EnsembleManager.updateBadges();
+            } else {
+                ConsoleManager.log(`Failed to save combo: ${result.error || 'unknown error'}`, 'error');
+            }
+        } catch (e) {
+            ConsoleManager.log(`Failed to save combo: ${e.message}`, 'error');
+        }
+    },
+
+    /** Selector change: a non-empty selection loads that combo. */
+    async onSelectorChange() {
+        const selector = document.getElementById('comboSelector');
+        const name = selector ? selector.value : '';
+        if (!name) return;
+        await this.load(name);
+    },
+
+    /** Load a combo by name and apply it to both passes. */
+    async load(name) {
+        if (!window.pywebview || !pywebview.api) return;
+
+        try {
+            const result = await pywebview.api.load_combo(name);
+            if (!result.success || !result.combo) {
+                ConsoleManager.log(`Failed to load combo: ${result.error || 'not found'}`, 'error');
+                await this.refreshList();
+                return;
+            }
+            const combo = result.combo;
+
+            if (combo.pass1) this.applyComboPass('pass1', combo.pass1, name);
+            if (combo.pass2) this.applyComboPass('pass2', combo.pass2, name);
+
+            // Round 2: restore the saved source audio language into both
+            // comboboxes; dispatching change on the canonical one syncs the
+            // Ensemble copy via the two-way listener in FormManager.init.
+            if (combo.source_language) {
+                const srcLang = document.getElementById('source-language');
+                if (srcLang) {
+                    srcLang.value = combo.source_language;
+                    srcLang.dispatchEvent(new Event('change'));
+                }
+            }
+
+            // Merge strategy and serial mode round-trip with the passes
+            if (combo.merge_strategy) {
+                EnsembleManager.state.mergeStrategy = combo.merge_strategy;
+                const el = document.getElementById('merge-strategy');
+                if (el) el.value = combo.merge_strategy;
+            }
+            if (combo.serial_mode !== undefined) {
+                EnsembleManager.state.serialMode = !!combo.serial_mode;
+                const el = document.getElementById('ensemble-serial');
+                if (el) el.checked = !!combo.serial_mode;
+            }
+
+            EnsembleManager.updateBadges();
+            ConsoleManager.log(`Combo loaded: ${name}`, 'success');
+        } catch (e) {
+            ConsoleManager.log(`Failed to load combo: ${e.message}`, 'error');
+        }
+    },
+
+    /** Apply one saved pass of a combo onto its live pass state and row
+     *  dropdowns.  Same field set and same silent-assignment-with-verification
+     *  approach as EnsembleManager.loadPresetIntoModal. */
+    applyComboPass(passKey, saved, comboName) {
+        const em = EnsembleManager;
+        const passState = em.state[passKey];
+        const prefix = passKey;
+
+        // Pipeline type change detection (same 4-flag form as loadPresetIntoModal)
+        const getPipelineType = (isT, isQ, isAW, isC) =>
+            isT ? 'transformers' : (isAW ? 'anime-whisper' : (isC ? 'cohere' : (isQ ? 'qwen' : 'legacy')));
+        const oldType = getPipelineType(passState.isTransformers, passState.isQwen, passState.isAnimeWhisper, passState.isCohere);
+        const isT = !!saved.isTransformers, isQ = !!saved.isQwen;
+        const isAW = !!saved.isAnimeWhisper, isC = !!saved.isCohere;
+        const newType = getPipelineType(isT, isQ, isAW, isC);
+
+        // Apply ALL saved fields to state (combos are stored verbatim, so read
+        // them back verbatim; enhanceForVad defaults true like 1.10.2+ presets)
+        if (saved.pipeline) passState.pipeline = saved.pipeline;
+        if (saved.sensitivity !== undefined && saved.sensitivity !== null) passState.sensitivity = saved.sensitivity;
+        if (saved.sceneDetector) passState.sceneDetector = saved.sceneDetector;
+        const savedEnhancerRemoved = em.isRemovedEnhancer(saved.speechEnhancer);
+        if (saved.speechEnhancer !== undefined && saved.speechEnhancer !== null && !savedEnhancerRemoved) {
+            passState.speechEnhancer = saved.speechEnhancer;
+        }
+        if (saved.speechSegmenter) passState.speechSegmenter = saved.speechSegmenter;
+        if (saved.vadVersion) passState.vadVersion = saved.vadVersion;
+        if (saved.model) passState.model = saved.model;
+        if (saved.framer !== undefined && saved.framer !== null) passState.framer = saved.framer;
+        if (saved.dspEffects) passState.dspEffects = saved.dspEffects;
+        passState.enhanceForVad = saved.enhanceForVad ?? true;
+        passState.isTransformers = isT;
+        passState.isQwen = isQ;
+        passState.isAnimeWhisper = isAW;
+        passState.isCohere = isC;
+        passState.customized = !!saved.customized;
+        passState.params = saved.params || null;
+        passState.presetName = null;   // a combo is not a preset
+        passState.comboName = comboName;
+        passState.isXxl = !!saved.isXxl;
+        // 1.10.1: the CrispASR mark and the Timing tab follow the pipeline
+        passState.isCrispasr = em.isCrispasrPipeline(passState.pipeline);
+        const savedTiming = saved.wordTimestamps;
+        passState.wordTimestamps = (passState.isCrispasr && (savedTiming === 'model' || savedTiming === 'aligner'))
+            ? savedTiming : null;
+        // BYOP (xxl) exe/args live on the shared state.xxl
+        if (passState.isXxl) {
+            if (saved.xxlExe) em.state.xxl.exePath = saved.xxlExe;
+            if (saved.xxlArgs !== undefined && saved.xxlArgs !== null) em.state.xxl.extraArgs = saved.xxlArgs;
+        }
+
+        // Update pass row dropdowns silently, with the same assignment
+        // verification as loadPresetIntoModal: a value the <select> does not
+        // offer blanks the control, so it is rolled back and warned about.
+        const setSilent = (id, val) => {
+            const el = document.getElementById(id);
+            if (!el || val === undefined || val === null) return;
+            const before = el.value;
+            el.value = val;
+            if (el.tagName === 'SELECT' && el.value !== String(val)) {
+                el.value = before;
+                ConsoleManager.log(
+                    `Combo "${comboName}": "${val}" is not available for ` +
+                    `${em.pipelineLabel(passKey)}, so ` +
+                    `"${el.value || 'nothing'}" has been kept instead.`, 'warn');
+            }
+        };
+        setSilent(`${prefix}-pipeline`, saved.pipeline);
+        setSilent(`${prefix}-sensitivity`, saved.sensitivity);
+        setSilent(`${prefix}-scene`, saved.sceneDetector);
+        em.updateRscnOption(passKey);
+        setSilent(`${prefix}-enhancer`, saved.speechEnhancer);
+        if (savedEnhancerRemoved) {
+            em.markRemovedEnhancer(passKey, saved.speechEnhancer);
+        } else if (saved.speechEnhancer !== undefined && saved.speechEnhancer !== null
+                && document.getElementById(`${prefix}-enhancer`)?.value === String(saved.speechEnhancer)) {
+            em.clearRemovedEnhancer(passKey);
+        }
+        em.populateSegmenterOptions(passKey);
+        if (passState.pipeline === 'balanced') {
+            setSilent(`${prefix}-segmenter`, passState.vadVersion || em.defaultVadVersion);
+        } else {
+            setSilent(`${prefix}-segmenter`, saved.speechSegmenter);
+        }
+
+        if (oldType !== newType) {
+            em.swapModelOptions(passKey, newType);
+            em.applyPipelinePresets(passKey, newType);
+        } else if (newType === 'legacy') {
+            em.swapModelOptions(passKey, newType);
+        }
+        setSilent(`${prefix}-model`, saved.model);
+
+        // Pass 2's enabled switch: set the checkbox, then let its own change
+        // listener update the state and the row's disabled/greyed UI.
+        if (passKey === 'pass2') {
+            const cb = document.getElementById('pass2-enabled');
+            if (cb) {
+                cb.checked = saved.enabled !== false;
+                cb.dispatchEvent(new Event('change'));
+            }
+        }
+
+        // Row-level UI that follows the state
+        if (typeof em.updateDspPanel === 'function') em.updateDspPanel(passKey);
+        if (typeof em.updateEnhanceForVadCheckbox === 'function') em.updateEnhanceForVadCheckbox(passKey);
+        em.updateRowGreyingState(passKey);
+
+        // CrispASR Timing tab and status line follow the loaded value
+        if (passState.isCrispasr) {
+            em.generateCrispasrTimingTab(passKey);
+            em.showTimingTab(true);
+        } else {
+            em.showTimingTab(false);
+        }
+        em.updateCrispasrStatus(passKey);
+    },
+
+    /** Delete the currently selected combo after confirmation. */
+    async deleteSelected() {
+        if (!window.pywebview || !pywebview.api) return;
+
+        const selector = document.getElementById('comboSelector');
+        const name = selector ? selector.value : '';
+        if (!name) return;
+
+        if (!confirm(I18n.t(`Delete combo "${name}"?`))) return;
+
+        try {
+            const result = await pywebview.api.delete_combo(name);
+            if (result.success) {
+                ConsoleManager.log(`Combo deleted: ${name}`, 'success');
+                await this.refreshList(false);
+            } else {
+                ConsoleManager.log(`Failed to delete combo: ${result.error || 'unknown error'}`, 'error');
+            }
+        } catch (e) {
+            ConsoleManager.log(`Failed to delete combo: ${e.message}`, 'error');
+        }
+    },
+};
+
+// ============================================================
 // Initialization
 // ============================================================
 document.addEventListener('DOMContentLoaded', async () => {
@@ -9866,6 +10170,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     KeyboardShortcuts.init();
     ThemeManager.init();
     EnsembleManager.init();
+    ComboManager.init();
     UpdateManager.init();
     UpdateCheckManager.init();
     TranslatorManager.init();
@@ -9904,6 +10209,8 @@ window.addEventListener('pywebviewready', async () => {
     await AppState.loadDefaultOutputDir();
     await EnsembleManager.updateSegmenterAvailability();
     await EnsembleManager.updateEnhancerAvailability();
+    // Combo list needs the API bridge (DOMContentLoaded ran before it was ready)
+    await ComboManager.refreshList(false);
 
     // Reload BYOP preferences now that API is available
     // (DOMContentLoaded init may have run before pywebview was ready)

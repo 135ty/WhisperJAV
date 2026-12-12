@@ -189,16 +189,6 @@
                             class="tab-button"
                             role="tab"
                             aria-selected="false"
-                            aria-controls="tab2-panel"
-                            id="tab2-button"
-                            data-tab="tab2"
-                        >
-                            Transcription Adv. Options
-                        </button>
-                        <button
-                            class="tab-button"
-                            role="tab"
-                            aria-selected="false"
                             aria-controls="tab3-panel"
                             id="tab3-button"
                             data-tab="tab3"
@@ -303,30 +293,8 @@
                                 </div>
                             </div>
 
-                        </div>
-
-                        <!-- Tab 2: Advanced Options -->
-                        <div
-                            class="tab-panel"
-                            id="tab2-panel"
-                            role="tabpanel"
-                            aria-labelledby="tab2-button"
-                        >
-                            <!-- Row 1: Model override + model select + Async + Debug -->
+                            <!-- Row 1: Async processing + Debug logging + Output format (model override removed) -->
                             <div class="form-row" id="adv-row-1">
-                                <div class="form-group">
-                                    <label class="checkbox-label">
-                                        <input type="checkbox" id="modelOverrideEnabled">
-                                        <span>Model override</span>
-                                    </label>
-                                </div>
-                                <div class="form-group tight-pair">
-                                    <select id="modelSelection" class="form-select" disabled>
-                                        <option value="large-v2" selected>large-v2</option>
-                                        <option value="large-v3">large-v3</option>
-                                        <option value="turbo">turbo</option>
-                                    </select>
-                                </div>
                                 <div class="form-group">
                                     <label class="checkbox-label">
                                         <input type="checkbox" id="asyncProcessing">
@@ -447,6 +415,36 @@
                             role="tabpanel"
                             aria-labelledby="tab3-button"
                         >
+                            <!-- Source audio language for the Ensemble run. Two-way synced with
+                                 the Transcription tab's #source-language: whichever changes updates
+                                 the other (silently, no cascade). -->
+                            <div class="form-row">
+                                <div class="form-group">
+                                    <label for="ensemble-source-language" class="form-label">Source audio language:</label>
+                                    <select id="ensemble-source-language" class="form-select">
+                                        <option value="japanese" selected>Japanese (日本語)</option>
+                                        <option value="korean">Korean (한국어)</option>
+                                        <option value="chinese">Chinese (中文)</option>
+                                        <option value="english">English</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <!-- Pass combos: save / load / delete the whole two-pass setup -->
+                            <div class="form-row" id="combo-row">
+                                <div class="form-group tight-pair">
+                                    <select id="comboSelector" class="form-select">
+                                        <option value="">Load combo...</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <button type="button" id="comboSaveBtn" class="btn btn-secondary btn-compact">Save Combo</button>
+                                </div>
+                                <div class="form-group">
+                                    <button type="button" id="comboDeleteBtn" class="btn btn-secondary btn-compact">Delete</button>
+                                </div>
+                            </div>
+
                             <div class="ensemble-grid">
                                 <!-- Header Row -->
                                 <div class="grid-header">

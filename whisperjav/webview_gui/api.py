@@ -294,6 +294,49 @@ class WhisperJAVAPI:
                 print(f"Could not end process {proc.pid}: {e}")
         return ended
 
+    # ------------------------------------------------------------------
+    # Close confirmation (round 2): veto the window close while a
+    # transcription or translation task is running, unless the user
+    # confirms.  The running state is read here, from the same fields the
+    # start/cancel/status paths maintain, so there is no second source of
+    # truth for the JS side to keep in sync (no set_busy calls needed).
+    # ------------------------------------------------------------------
+
+    def _is_task_running(self) -> bool:
+        """True while any ASR run (self.process, all run kinds) or the SRT
+        translation worker is still active."""
+        if self.process is not None and self.status == "running":
+            return True
+        translate_process = getattr(self, "_translate_process", None)
+        return (translate_process is not None
+                and getattr(self, "_translate_status", "idle") == "running")
+
+    def on_closing(self) -> bool:
+        """
+        pywebview ``window.events.closing`` handler: return False to veto the
+        close.  While a task is running, ask for confirmation via a native
+        message box first (bilingual text, round 2).  Not callable from the
+        page (the JS bridge only exposes methods the page is meant to call,
+        and this takes no arguments from it anyway).
+        """
+        if not self._is_task_running():
+            return True
+        try:
+            import ctypes
+            MB_YESNO = 0x04
+            MB_ICONWARNING = 0x30
+            IDYES = 6
+            result = ctypes.windll.user32.MessageBoxW(
+                0,
+                "A task is running. Close anyway?\n\u6709\u4efb\u52a1\u6b63\u5728\u8fd0\u884c\uff0c\u786e\u5b9a\u8981\u5173\u95ed\u5417\uff1f",
+                "WhisperJAV GUI",
+                MB_YESNO | MB_ICONWARNING)
+            return result == IDYES
+        except Exception:
+            # No message box available (e.g. non-Windows): do not silently
+            # kill a running task — veto the close instead.
+            return False
+
     def _output_dir(self, options: Dict[str, Any]) -> Any:
         """
         The output folder to pass on as --output-dir.
@@ -4369,8 +4412,6 @@ class WhisperJAVAPI:
         "source_language":           "sourceLanguage",
         "subs_language":             "subsLanguage",
         "sensitivity":               "sensitivity",
-        "model_override_enabled":    "modelOverrideEnabled",
-        "model_override":            "modelOverride",
         "output_to_source":          "outputToSource",
         "output_dir":                "outputDir",
         "debug_logging":             "debugLogging",
@@ -4578,6 +4619,47 @@ class WhisperJAVAPI:
         try:
             from whisperjav.settings.presets import delete_preset
             ok = delete_preset(name)
+            return {"success": ok}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    # ------------------------------------------------------------------
+    # Pass combos (pass1+pass2 combination save/load)
+    # ------------------------------------------------------------------
+
+    def list_combos(self) -> Dict[str, Any]:
+        """List saved pass combos (name/created_at/updated_at only)."""
+        try:
+            from whisperjav.settings.combos import list_combos
+            return {"success": True, "combos": list_combos()}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def load_combo(self, name: str) -> Dict[str, Any]:
+        """Load a pass combo.  *data* is passed through verbatim (no key conversion)."""
+        try:
+            from whisperjav.settings.combos import load_combo
+            data = load_combo(name)
+            if data is None:
+                return {"success": False, "error": f"Combo not found: {name}"}
+            return {"success": True, "combo": data}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def save_combo(self, name: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Save a pass combo.  *data* is stored verbatim (no key conversion)."""
+        try:
+            from whisperjav.settings.combos import save_combo
+            ok = save_combo(name, data)
+            return {"success": ok}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    def delete_combo(self, name: str) -> Dict[str, Any]:
+        """Delete a pass combo by name."""
+        try:
+            from whisperjav.settings.combos import delete_combo
+            ok = delete_combo(name)
             return {"success": ok}
         except Exception as e:
             return {"success": False, "error": str(e)}

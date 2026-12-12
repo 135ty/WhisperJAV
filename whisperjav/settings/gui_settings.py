@@ -45,8 +45,6 @@ DEFAULT_GUI_SETTINGS = {
     "source_language": "japanese",
     "subs_language": "native",
     "sensitivity": "aggressive",
-    "model_override_enabled": False,
-    "model_override": "",
     "output_to_source": True,
     "output_dir": "",
     "debug_logging": False,
