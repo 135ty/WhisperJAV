@@ -379,6 +379,16 @@ def create_window():
 
     window = webview.create_window(**window_kwargs)
 
+    # Round 2: confirm before closing while a transcription or translation
+    # task is running.  pywebview vetoes the close when a `closing` handler
+    # returns False; the handler is the API's on_closing() (native bilingual
+    # message box).  Wired defensively: an old pywebview without the closing
+    # event must not break window creation.
+    try:
+        window.events.closing += api.on_closing
+    except Exception as e:
+        print(f"Warning: close-while-running confirmation unavailable: {e}")
+
     # Return the window along with icon path and whether icon was applied via kwarg
     return window, icon_path, icon_used
 
