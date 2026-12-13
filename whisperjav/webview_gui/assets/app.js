@@ -3235,6 +3235,8 @@ const EnsembleManager = {
         // Update DSP and BYOP panel visibility for Pass 2
         this.updateDspPanel('pass2');
         this.updateByopPanel();
+        // Refresh the pass2 badge: unchecking pass2 must drop the combo name.
+        this.updateBadges();
     },
 
     // 1.10.2 (owner W603): a speech enhancer value the Speech Enhancer menu does not offer -- see removedEnhancer above.
@@ -3403,10 +3405,15 @@ const EnsembleManager = {
             const btn = document.getElementById(`customize-${passKey}`);
             const passState = this.state[passKey];
             if (!badge) return;
+            // A combo saves the pass1+pass2 pair, so while pass2 is unchecked
+            // neither row may advertise the combo name (owner request): with
+            // pass2 off the run is not the configuration the combo name stands
+            // for. Re-ticking pass2 brings the name back.
+            const comboName = this.state.pass2.enabled ? passState.comboName : null;
             // 1.10.0 (item 6): a preset's name is the user's own text, never translated.
             // A combo's name is the user's own text too and wins over a preset name —
             // loading a combo clears presetName anyway, this is belt and braces.
-            const badgeName = passState.comboName || passState.presetName;
+            const badgeName = comboName || passState.presetName;
             badge.toggleAttribute('data-i18n-skip', !!badgeName);
 
             if (badgeName) {

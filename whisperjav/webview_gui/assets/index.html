@@ -911,12 +911,6 @@
                                             <input type="checkbox" id="ensembleTranslateAfter">
                                             <span>AI-translate</span>
                                         </label>
-                                        <!-- Linked with the AI Subtitle Translate tab's
-                                             translatorMatchVideoName checkbox (app.js sync) -->
-                                        <label class="checkbox-label" title="Save the translation as &lt;video name&gt;.srt (the video file's own stem, subtitle suffix kept) and move the video's other subtitle files beside it — pass1/pass2/merged subtitles and their .subtrans states — into a raw_subs folder, so a player matches the subtitles at once.">
-                                            <input type="checkbox" id="ensembleMatchVideoName">
-                                            <span>Name subtitles after the video (others to raw_subs)</span>
-                                        </label>
                                     </div>
                                     <div class="translate-inline-settings" id="ensembleTranslateSettings">
                                         <select id="ensembleTranslateProvider" class="form-select compact" title="Translation provider">
@@ -982,6 +976,16 @@
                                             <span class="ollama-ready-text">Ollama server connected</span>
                                         </div>
                                     </div>
+                                </div>
+
+                                <!-- Linked with the AI Subtitle Translate tab's
+                                     translatorMatchVideoName checkbox (app.js sync).
+                                     Own row — not part of the AI-translate settings row. -->
+                                <div class="form-row" id="ensembleMatchVideoNameRow">
+                                    <label class="checkbox-label" title="Save the translation as &lt;video name&gt;.srt (the video file's own stem, subtitle suffix kept) and move the video's other subtitle files beside it — pass1/pass2/merged subtitles and their .subtrans states — into a raw_subs folder, so a player matches the subtitles at once.">
+                                        <input type="checkbox" id="ensembleMatchVideoName">
+                                        <span>Name subtitles after the video (others to raw_subs)</span>
+                                    </label>
                                 </div>
                             </div>
                         </div>
